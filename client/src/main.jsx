@@ -3391,6 +3391,35 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout }
                   }}
                 />
               </label>
+
+              {serverUrl ? (
+                <button
+                  type="button"
+                  className="cloud-btn secondary"
+                  onClick={() => {
+                    localStorage.removeItem('server_url');
+                    setServerUrl('');
+                    alert('✓ Switched to Local PC Database (Offline). The app will now reload.');
+                    window.location.reload();
+                  }}
+                >
+                  💻 Switch to Local Desktop (Offline)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="cloud-btn"
+                  style={{ background: 'rgba(56, 189, 248, 0.2)', borderColor: '#38bdf8', color: '#38bdf8', fontWeight: 600 }}
+                  onClick={() => {
+                    localStorage.setItem('server_url', DEFAULT_CLOUD_API_URL);
+                    setServerUrl(DEFAULT_CLOUD_API_URL);
+                    alert('✓ Connected Desktop to Cloud Server! The app will now reload so it syncs with your mobile app.');
+                    window.location.reload();
+                  }}
+                >
+                  ☁️ Connect Desktop to Cloud (Sync with Mobile)
+                </button>
+              )}
             </div>
           </div>
         </div>
