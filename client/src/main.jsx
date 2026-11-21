@@ -3040,7 +3040,13 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout }
                 {DATE_FORMATS.map(f => <option key={f} value={f}>{f}</option>)}
               </select>
             </label>
-            <label className="settings-field-label server-url-label" style={{ gridColumn: 'span 2' }}>Server / API URL (For Android Mobile App & Remote Sync)
+            <div className="server-url-section" style={{ gridColumn: 'span 2', background: 'rgba(15, 23, 42, 0.6)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '12px', padding: '14px', marginTop: '6px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
+                <span style={{ fontWeight: 600, fontSize: '0.9rem', color: '#e2e8f0' }}>Backend Server Connection (Mobile & Cloud Sync)</span>
+                <span style={{ fontSize: '0.78rem', padding: '3px 8px', borderRadius: '12px', background: serverUrl ? 'rgba(56, 189, 248, 0.15)' : 'rgba(16, 185, 129, 0.15)', color: serverUrl ? '#38bdf8' : '#34d399', border: `1px solid ${serverUrl ? 'rgba(56, 189, 248, 0.3)' : 'rgba(16, 185, 129, 0.3)'}` }}>
+                  {serverUrl ? '☁️ Connected to Cloud (Syncs with Mobile)' : '💻 Local Desktop Database'}
+                </span>
+              </div>
               <input
                 type="text"
                 placeholder="e.g. https://networth-tracker-dzfc.onrender.com (Leave blank for local desktop)"
@@ -3050,11 +3056,40 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout }
                   if (e.target.value.trim()) localStorage.setItem('server_url', e.target.value.trim());
                   else localStorage.removeItem('server_url');
                 }}
+                style={{ width: '100%', marginBottom: '10px' }}
               />
-              <small className="settings-field-note">
-                On your Android phone, enter your PC's IP or cloud server URL here so your phone syncs with this system.
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ fontSize: '0.8rem', padding: '6px 12px', background: 'rgba(56, 189, 248, 0.15)', borderColor: '#38bdf8', color: '#38bdf8' }}
+                  onClick={() => {
+                    localStorage.setItem('server_url', DEFAULT_CLOUD_API_URL);
+                    setServerUrl(DEFAULT_CLOUD_API_URL);
+                    alert('✓ Switched to Cloud Server! The page will now reload so both Desktop and Mobile use the exact same Cloud database.');
+                    window.location.reload();
+                  }}
+                >
+                  ☁️ Connect Desktop to Cloud (Sync with Mobile)
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  style={{ fontSize: '0.8rem', padding: '6px 12px' }}
+                  onClick={() => {
+                    localStorage.removeItem('server_url');
+                    setServerUrl('');
+                    alert('✓ Switched to Local Desktop Database (Offline). The page will now reload.');
+                    window.location.reload();
+                  }}
+                >
+                  💻 Switch to Local Desktop (Offline)
+                </button>
+              </div>
+              <small className="settings-field-note" style={{ display: 'block', marginTop: '8px' }}>
+                💡 <b>Device Sync</b>: When Desktop and Mobile are both connected to <code>https://networth-tracker-dzfc.onrender.com</code>, all transactions, assets, and net worth match 100% in real time. (Remember to Export your portfolio on desktop and Import it after connecting to Cloud to carry over your existing records).
               </small>
-            </label>
+            </div>
           </div>
           
           <div className="app-info-section about-networth-card">
