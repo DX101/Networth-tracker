@@ -1,6 +1,7 @@
 const initSqlJs = require('sql.js');
 const fs = require('fs');
 const path = require('path');
+const { restoreFromGoogleDrive, scheduleGoogleDriveSync } = require('./gdrive-sync');
 
 const DB_DIR = (() => {
   if (process.env.DB_DIR) return process.env.DB_DIR;
@@ -16,8 +17,19 @@ let inTransaction = false;
 /** Called once at startup. Returns a wrapped db ready for synchronous use. */
 async function initDb() {
   if (_db) return _db;
+
+  // On boot (especially on cloud hosts with ephemeral storage like Render), restore from Google Drive if needed
+  const dbMissingOrEmpty = !fs.existsSync(DB_PATH) || fs.statSync(DB_PATH).size === 0;
+  if (dbMissingOrEmpty || process.env.AUTO_RESTORE_ON_BOOT === 'true') {
+    try {
+      await restoreFromGoogleDrive(DB_PATH);
+    } catch (e) {
+      console.warn('[DB] Google Drive boot restore note:', e.message);
+    }
+  }
+
   const SQL = await initSqlJs();
-  if (fs.existsSync(DB_PATH)) {
+  if (fs.existsSync(DB_PATH) && fs.statSync(DB_PATH).size > 0) {
     _rawDb = new SQL.Database(fs.readFileSync(DB_PATH));
   } else {
     _rawDb = new SQL.Database();
@@ -37,6 +49,7 @@ function saveDb() {
   if (!_rawDb || inTransaction) return;
   const data = _rawDb.export();
   fs.writeFileSync(DB_PATH, Buffer.from(data));
+  scheduleGoogleDriveSync(DB_PATH);
 }
 
 // ── Compatibility wrappers (mirror better-sqlite3 API) ──

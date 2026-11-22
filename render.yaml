@@ -14,3 +14,11 @@ services:
         generateValue: true
       - key: DB_DIR
         value: /data
+      - key: AUTO_RESTORE_ON_BOOT
+        value: "true"
+      - key: GDRIVE_CLIENT_ID
+        sync: false
+      - key: GDRIVE_CLIENT_SECRET
+        sync: false
+      - key: GDRIVE_REFRESH_TOKEN
+        sync: false
