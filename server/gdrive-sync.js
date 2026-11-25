@@ -171,6 +171,7 @@ function scheduleGoogleDriveSync(targetDbPath, delayMs = 6000) {
   syncTimeout = setTimeout(() => {
     uploadToGoogleDrive(targetDbPath);
   }, delayMs);
+  if (syncTimeout?.unref) syncTimeout.unref();
 }
 
 module.exports = {

@@ -87,7 +87,11 @@ router.get('/live-rates', async (req, res) => {
     try {
       const ticker = `${sym}${base}=X`;
       const response = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}`, {
-        signal: AbortSignal.timeout(3000)
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+          'Accept': 'application/json'
+        },
+        signal: AbortSignal.timeout(4000)
       });
       if (response.ok) {
         const data = await response.json();

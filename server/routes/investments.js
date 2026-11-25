@@ -31,6 +31,144 @@ function isFdorRd(category) {
   return isFd(category) || isRd(category);
 }
 
+const BROWSER_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+  'Accept': 'application/json'
+};
+
+function cleanMfQuery(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/\b(dir|direct|reg|regular|gr|growth|idcw|dividend|payout|plan|option|fund|mutual)\b/gi, ' ')
+    .replace(/[^\w\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanStockTicker(raw, currency) {
+  if (!raw) return '';
+  let t = String(raw).trim();
+  const parenMatch = t.match(/\(([^)]+)\)/);
+  if (parenMatch) t = parenMatch[1].trim();
+  t = t.replace(/[^\w\.\-\&\^]/g, '');
+  const cur = (currency || 'INR').toUpperCase();
+  if (cur === 'INR' && !t.includes('.') && !t.includes('^')) {
+    t = t + '.NS';
+  }
+  return t;
+}
+
+async function pMap(items, mapper, concurrency = 6) {
+  const results = [];
+  let index = 0;
+  async function worker() {
+    while (index < items.length) {
+      const i = index++;
+      results[i] = await mapper(items[i], i);
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, worker);
+  await Promise.all(workers);
+  return results;
+}
+
+async function resolveLivePrice(inv, usdRate = 94.0) {
+  const isMf = inv.category && inv.category.toLowerCase().includes('mutual');
+  const rawTicker = (inv.ticker || '').trim();
+  const assetName = (inv.asset_name || '').trim();
+  const targetCur = (inv.currency || 'INR').toUpperCase();
+
+  // 1. Check Indian Mutual Funds (MFAPI / AMFI)
+  if (isMf || /^\d{5,7}$/.test(rawTicker)) {
+    let schemeCode = /^\d{5,7}$/.test(rawTicker) ? rawTicker : null;
+    if (!schemeCode) {
+      const q = cleanMfQuery(rawTicker || assetName);
+      if (q) {
+        try {
+          const searchRes = await fetch(`https://api.mfapi.in/mf/search?q=${encodeURIComponent(q)}`, {
+            headers: BROWSER_HEADERS,
+            signal: AbortSignal.timeout(4000)
+          });
+          if (searchRes.ok) {
+            const list = await searchRes.json();
+            if (Array.isArray(list) && list.length > 0) {
+              const directGrowth = list.find(s => /direct/i.test(s.schemeName) && /growth/i.test(s.schemeName));
+              const direct = list.find(s => /direct/i.test(s.schemeName));
+              const best = directGrowth || direct || list[0];
+              schemeCode = best.schemeCode;
+            }
+          }
+        } catch (e) {
+          // fallback
+        }
+      }
+    }
+
+    if (schemeCode) {
+      try {
+        const mfRes = await fetch(`https://api.mfapi.in/mf/${schemeCode}`, {
+          headers: BROWSER_HEADERS,
+          signal: AbortSignal.timeout(4000)
+        });
+        if (mfRes.ok) {
+          const mfData = await mfRes.json();
+          const nav = Number(mfData?.data?.[0]?.nav);
+          if (!isNaN(nav) && nav > 0) {
+            return {
+              price: nav,
+              currency: 'INR',
+              source: 'MFAPI',
+              resolvedTicker: String(schemeCode),
+              name: mfData?.meta?.scheme_name || assetName
+            };
+          }
+        }
+      } catch (e) {
+        // fallback
+      }
+    }
+  }
+
+  // 2. Stocks & ETFs via Yahoo Finance
+  const symbol = cleanStockTicker(rawTicker || assetName, targetCur);
+  if (!symbol) return null;
+
+  try {
+    const resp = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`, {
+      headers: BROWSER_HEADERS,
+      signal: AbortSignal.timeout(4000)
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const meta = data?.chart?.result?.[0]?.meta;
+      const rawPrice = meta?.regularMarketPrice;
+      const quoteCurrency = (meta?.currency || targetCur).toUpperCase();
+
+      if (rawPrice !== undefined && rawPrice !== null) {
+        let finalPrice = rawPrice;
+        if (targetCur === 'INR' && quoteCurrency === 'USD') {
+          finalPrice = Number((rawPrice * usdRate).toFixed(2));
+        } else if (targetCur === 'USD' && quoteCurrency === 'INR') {
+          finalPrice = Number((rawPrice / usdRate).toFixed(4));
+        }
+
+        return {
+          price: finalPrice,
+          rawPrice,
+          currency: targetCur,
+          quoteCurrency,
+          resolvedTicker: symbol,
+          source: 'Yahoo'
+        };
+      }
+    }
+  } catch (e) {
+    // ignore
+  }
+
+  return null;
+}
+
 // GET all investments
 router.get('/', (req, res) => {
   try {
@@ -47,6 +185,45 @@ router.get('/', (req, res) => {
       pnl_percent: item.buy_price > 0 ? ((item.current_price - item.buy_price) / item.buy_price * 100) : 0
     }));
     res.json(enriched);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET single quote
+router.get('/quote', async (req, res) => {
+  try {
+    const db = getDb();
+    const userId = req.user?.id || 1;
+    const { ticker, name, category, currency } = req.query;
+
+    if (!ticker && !name) {
+      return res.status(400).json({ error: 'Ticker or Name is required' });
+    }
+
+    const settings = db.prepare('SELECT * FROM settings WHERE user_id = ?').get(userId) || {};
+    let rates = {};
+    try { rates = JSON.parse(settings.exchange_rates || '{}'); } catch(e) {}
+    const usdRate = Number(rates.USD) || 94.0;
+
+    const result = await resolveLivePrice({
+      ticker: ticker || '',
+      asset_name: name || '',
+      category: category || '',
+      currency: currency || settings.currency || 'INR'
+    }, usdRate);
+
+    if (result && result.price !== undefined && result.price !== null) {
+      res.json({
+        success: true,
+        price: result.price,
+        currency: result.currency,
+        resolvedTicker: result.resolvedTicker,
+        source: result.source
+      });
+    } else {
+      res.status(404).json({ error: `Could not fetch live price for "${ticker || name}"` });
+    }
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -488,8 +665,8 @@ router.post('/sync-prices', async (req, res) => {
   try {
     const db = getDb();
     const userId = req.user?.id || 1;
-    const rows = db.prepare('SELECT DISTINCT ticker, asset_name, currency FROM investments WHERE ticker IS NOT NULL AND ticker != "" AND user_id = ?').all(userId);
-    if (rows.length === 0) return res.json({ message: 'No tickers to sync', updated: 0 });
+    const rows = db.prepare('SELECT id, asset_name, category, ticker, currency, current_price FROM investments WHERE ticker IS NOT NULL AND ticker != "" AND user_id = ?').all(userId);
+    if (rows.length === 0) return res.json({ message: 'No tickers to sync', updated: 0, total: 0 });
 
     const settings = db.prepare('SELECT * FROM settings WHERE user_id = ?').get(userId) || {};
     let rates = {};
@@ -497,48 +674,40 @@ router.post('/sync-prices', async (req, res) => {
     const usdRate = Number(rates.USD) || 94.0;
 
     let updatedCount = 0;
-    const updateStmt = db.prepare("UPDATE investments SET current_price=?, updated_at=datetime('now') WHERE ticker=? AND user_id=? AND (currency=? OR (currency IS NULL AND ?='INR'))");
-    
-    // Group by ticker to avoid redundant Yahoo Finance requests
-    const tickersMap = {};
-    for (const r of rows) {
-      if (!tickersMap[r.ticker]) tickersMap[r.ticker] = [];
-      tickersMap[r.ticker].push(r);
-    }
+    const failedList = [];
 
-    for (const [ticker, items] of Object.entries(tickersMap)) {
+    // Parallel fetch with concurrency 6
+    await pMap(rows, async (inv) => {
       try {
-        const response = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}`, {
-          signal: AbortSignal.timeout(4000)
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const rawPrice = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
-          const quoteCurrency = data?.chart?.result?.[0]?.meta?.currency || 'USD';
-          if (rawPrice !== undefined && rawPrice !== null) {
-            for (const item of items) {
-              const itemCur = item.currency || 'INR';
-              let finalPrice = rawPrice;
-              if (itemCur === 'INR' && quoteCurrency === 'USD') {
-                finalPrice = Number((rawPrice * usdRate).toFixed(2));
-              } else if (itemCur === 'USD' && quoteCurrency === 'INR') {
-                finalPrice = Number((rawPrice / usdRate).toFixed(4));
-              }
-              updateStmt.run(finalPrice, ticker, userId, item.currency, item.currency);
-              updatedCount++;
-            }
+        const resolved = await resolveLivePrice(inv, usdRate);
+        if (resolved && resolved.price !== undefined && resolved.price !== null) {
+          if (resolved.resolvedTicker && resolved.resolvedTicker !== inv.ticker && !/^\d+$/.test(resolved.resolvedTicker)) {
+            db.prepare("UPDATE investments SET current_price = ?, ticker = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+              .run(resolved.price, resolved.resolvedTicker, inv.id, userId);
+          } else {
+            db.prepare("UPDATE investments SET current_price = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+              .run(resolved.price, inv.id, userId);
           }
+          updatedCount++;
+        } else {
+          failedList.push(inv.ticker || inv.asset_name);
         }
       } catch (e) {
-        console.error(`Failed to fetch price for ${ticker}`, e);
+        console.error(`Failed to update price for ${inv.asset_name}:`, e.message);
+        failedList.push(inv.ticker || inv.asset_name);
       }
-    }
+    }, 6);
     
     if (updatedCount > 0) {
       await takeSnapshot(userId);
     }
     
-    res.json({ message: 'Sync complete', updated: updatedCount });
+    res.json({
+      message: `Updated prices for ${updatedCount} asset${updatedCount === 1 ? '' : 's'}`,
+      updated: updatedCount,
+      total: rows.length,
+      failed: failedList
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

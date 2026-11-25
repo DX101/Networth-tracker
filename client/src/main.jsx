@@ -1618,7 +1618,36 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
   const [nativePrice, setNativePrice] = useState(initialNative);
   const [inrPrice, setInrPrice] = useState(Number(initialInr.toFixed(2)));
   const [saving, setSaving] = useState(false);
+  const [fetchingPrice, setFetchingPrice] = useState(false);
   const [error, setError] = useState('');
+  const [fetchMsg, setFetchMsg] = useState('');
+
+  const canAutoFetch = !isFixedIncome(asset.category) && (Boolean(asset.ticker) || Boolean(asset.asset_name));
+
+  const handleAutoFetch = async () => {
+    setFetchingPrice(true);
+    setError('');
+    setFetchMsg('');
+    try {
+      const q = new URLSearchParams({
+        ticker: asset.ticker || '',
+        name: asset.asset_name || '',
+        category: asset.category || '',
+        currency: asset.currency || settings.currency || 'INR'
+      });
+      const res = await api(`/investments/quote?${q.toString()}`);
+      if (res && res.price !== undefined && res.price !== null) {
+        handleNativeChange(res.price);
+        setFetchMsg(`Fetched live price via ${res.source || 'market'}: ${res.price}`);
+      } else {
+        setError(res?.error || 'Could not fetch live price');
+      }
+    } catch (e) {
+      setError('Failed to fetch price: ' + (e.message || 'Network error'));
+    } finally {
+      setFetchingPrice(false);
+    }
+  };
 
   const handleNativeChange = (val) => {
     setNativePrice(val);
@@ -1659,8 +1688,23 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
         {error && <div className="error">{error}</div>}
 
         <div style={{ display: 'grid', gap: '14px' }}>
-          <label>
-            Price in {asset.currency || settings.currency} ({CURRENCIES[asset.currency] || settings.currency_symbol || '₹'})
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+              <label style={{ margin: 0, fontSize: '13px', fontWeight: 600 }}>
+                Price in {asset.currency || settings.currency} ({CURRENCIES[asset.currency] || settings.currency_symbol || '₹'})
+              </label>
+              {canAutoFetch && (
+                <button 
+                  type="button" 
+                  className="secondary" 
+                  onClick={handleAutoFetch} 
+                  disabled={fetchingPrice}
+                  style={{ fontSize: '12px', padding: '4px 10px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                >
+                  {fetchingPrice ? '⏳ Fetching...' : '⚡ Auto-Fetch Price'}
+                </button>
+              )}
+            </div>
             <input 
               type="number" 
               step="any" 
@@ -1668,7 +1712,8 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
               value={nativePrice} 
               onChange={e => handleNativeChange(e.target.value)} 
             />
-          </label>
+            {fetchMsg && <div style={{ fontSize: '12px', color: '#10b981', marginTop: '4px' }}>✓ {fetchMsg}</div>}
+          </div>
 
           {isForeign && (
             <div style={{ background: 'rgba(56, 189, 248, 0.08)', border: '1px solid #0284c7', borderRadius: '10px', padding: '12px' }}>
@@ -3608,7 +3653,10 @@ function PortfolioTracker({ settings, categories }) {
       if (result.updated > 0) {
         await load();
       }
-      alert(result.message + ` (${result.updated} assets updated)`);
+      const msg = result.updated > 0
+        ? `Successfully updated live prices for ${result.updated} of ${result.total || result.updated} assets!`
+        : (result.message || 'Auto-fetch complete.');
+      alert(msg);
     } catch (err) {
       alert('Failed to sync prices: ' + err.message);
     }
