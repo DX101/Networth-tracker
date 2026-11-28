@@ -332,6 +332,28 @@ function initSchema(db) {
   ensureCategoriesColumns(db);
   ensureInsuranceTable(db);
   ensureMultiUserSchema(db);
+  ensureUserColumns(db);
+}
+
+function ensureUserColumns(db) {
+  try {
+    const cols = db.prepare('PRAGMA table_info(users)').all().map(c => c.name);
+    if (!cols.includes('email')) {
+      db.exec("ALTER TABLE users ADD COLUMN email TEXT DEFAULT NULL");
+    }
+    if (!cols.includes('reset_token')) {
+      db.exec("ALTER TABLE users ADD COLUMN reset_token TEXT DEFAULT NULL");
+    }
+    if (!cols.includes('reset_token_expiry')) {
+      db.exec("ALTER TABLE users ADD COLUMN reset_token_expiry TEXT DEFAULT NULL");
+    }
+    // Set Dipayan's email if not set
+    try {
+      db.prepare("UPDATE users SET email = 'dipayandatta007@gmail.com' WHERE LOWER(username) = 'dipayan' AND (email IS NULL OR email = '')").run();
+    } catch (_) {}
+  } catch (e) {
+    console.warn('[DB] ensureUserColumns note:', e.message);
+  }
 }
 
 function ensureMultiUserSchema(db) {
@@ -702,4 +724,4 @@ function seedDefaultCategories(db) {
     '10 asset, 5 liability, 7 income, 12 expense, 8 investment, 9 transfer');
 }
 
-module.exports = { initDb, getDb, ensureBudgetColumns, ensureSnapshotColumns, ensureInvestmentColumns, ensureSettingsColumns, ensureCashflowColumns, ensureCategoriesColumns, ensureInsuranceTable, DB_PATH };
+module.exports = { initDb, getDb, ensureBudgetColumns, ensureSnapshotColumns, ensureInvestmentColumns, ensureSettingsColumns, ensureCashflowColumns, ensureCategoriesColumns, ensureInsuranceTable, ensureUserColumns, DB_PATH };

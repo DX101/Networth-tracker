@@ -660,20 +660,115 @@ function investmentInvestedAmount(item, settings) {
 function Auth({ onLogin }) {
   const isMobileApp = isMobileClient();
 
-  const [mode, setMode] = useState('login');
+  const [mode, setMode] = useState('login'); // 'login' | 'register' | 'forgot' | 'reset'
   const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [resetToken, setResetToken] = useState('');
   const [error, setError] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+  const [directResetUrl, setDirectResetUrl] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [showServerConfig, setShowServerConfig] = useState(isMobileApp && !localStorage.getItem('server_url'));
   const [serverUrl, setServerUrl] = useState(localStorage.getItem('server_url') || (isMobileApp ? DEFAULT_CLOUD_API_URL : ''));
+
+  useEffect(() => {
+    function checkHash() {
+      const hash = window.location.hash || '';
+      if (hash.includes('reset-token=')) {
+        const token = hash.split('reset-token=')[1]?.split('&')[0];
+        if (token) {
+          setResetToken(token);
+          setMode('reset');
+          setError('');
+          setSuccessMsg('');
+        }
+      }
+    }
+    checkHash();
+    window.addEventListener('hashchange', checkHash);
+    return () => window.removeEventListener('hashchange', checkHash);
+  }, []);
 
   async function submit(e) {
     e.preventDefault();
     setError('');
+    setSuccessMsg('');
+    setDirectResetUrl('');
+    setSubmitting(true);
+
     try {
-      const data = await api(`/auth/${mode}`, { method: 'POST', body: JSON.stringify({ username: username.trim(), password }) });
-      localStorage.setItem('token', data.token);
-      onLogin(data.user);
+      if (mode === 'login') {
+        const data = await api('/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ username: username.trim(), password })
+        });
+        localStorage.setItem('token', data.token);
+        if (data.user) localStorage.setItem('user', JSON.stringify(data.user));
+        onLogin(data.user);
+      } else if (mode === 'register') {
+        if (!email.trim()) {
+          setError('Email is required for account security and password recovery.');
+          setSubmitting(false);
+          return;
+        }
+        if (password !== confirmPassword) {
+          setError('Passwords do not match.');
+          setSubmitting(false);
+          return;
+        }
+        const data = await api('/auth/register', {
+          method: 'POST',
+          body: JSON.stringify({ username: username.trim(), email: email.trim(), password })
+        });
+        localStorage.setItem('token', data.token);
+        if (data.user) localStorage.setItem('user', JSON.stringify(data.user));
+        onLogin(data.user);
+      } else if (mode === 'forgot') {
+        const identifier = (email || username).trim();
+        if (!identifier) {
+          setError('Please enter your email or username.');
+          setSubmitting(false);
+          return;
+        }
+        const data = await api('/auth/forgot-password', {
+          method: 'POST',
+          body: JSON.stringify({ identifier })
+        });
+        setSuccessMsg(data.message || 'Password reset link generated.');
+        if (data.resetUrl) {
+          setDirectResetUrl(data.resetUrl);
+        }
+      } else if (mode === 'reset') {
+        if (!resetToken.trim()) {
+          setError('Missing password reset token. Please request a new link.');
+          setSubmitting(false);
+          return;
+        }
+        if (password.length < 4) {
+          setError('New password must be at least 4 characters long.');
+          setSubmitting(false);
+          return;
+        }
+        if (password !== confirmPassword) {
+          setError('Passwords do not match.');
+          setSubmitting(false);
+          return;
+        }
+        const data = await api('/auth/reset-password', {
+          method: 'POST',
+          body: JSON.stringify({ token: resetToken.trim(), new_password: password })
+        });
+        setSuccessMsg(data.message || 'Password reset successfully! You can now log in.');
+        setMode('login');
+        setPassword('');
+        setConfirmPassword('');
+        setResetToken('');
+        if (window.location.hash.includes('reset-token=')) {
+          window.location.hash = '';
+        }
+      }
     } catch (err) {
       const msg = err.message || '';
       if (
@@ -689,8 +784,10 @@ function Auth({ onLogin }) {
         setError("Cannot reach backend server. Tap 'Configure Server URL' below and tap '☁️ Connect to Cloud Server' (https://networth-tracker-dzfc.onrender.com). If the server was sleeping, please wait a few seconds and try again.");
         setShowServerConfig(true);
       } else {
-        setError(err.message);
+        setError(err.message || 'Authentication failed');
       }
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -716,14 +813,171 @@ function Auth({ onLogin }) {
     <div className="auth-shell">
       <form className="auth-card" onSubmit={submit}>
         <h1>NetWorth Tracker</h1>
-        <p>{mode === 'login' ? 'Sign in to continue' : 'Create an account'}</p>
+        <p>
+          {mode === 'login' && 'Sign in to continue'}
+          {mode === 'register' && 'Create an account'}
+          {mode === 'forgot' && 'Reset your password'}
+          {mode === 'reset' && 'Set a new password'}
+        </p>
+
         {error && <div className="error">{error}</div>}
-        <input placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} />
-        <input placeholder="Password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
-        <button>{mode === 'login' ? 'Login' : 'Register'}</button>
-        <button type="button" className="link" onClick={() => setMode(mode === 'login' ? 'register' : 'login')}>
-          {mode === 'login' ? 'Register new account' : 'Back to login'}
-        </button>
+        {successMsg && (
+          <div style={{ background: 'rgba(52, 211, 153, 0.15)', color: '#34d399', border: '1px solid #10b981', padding: '10px 14px', borderRadius: '8px', fontSize: '13px', marginBottom: '12px', textAlign: 'left' }}>
+            {successMsg}
+          </div>
+        )}
+        {directResetUrl && (
+          <div style={{ background: 'rgba(56, 189, 248, 0.15)', border: '1px solid #0ea5e9', padding: '10px 14px', borderRadius: '8px', marginBottom: '12px', textAlign: 'left' }}>
+            <div style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '6px' }}>Direct Reset Link:</div>
+            <a
+              href={directResetUrl}
+              style={{ color: '#38bdf8', fontSize: '13px', wordBreak: 'break-all', textDecoration: 'underline' }}
+              onClick={(e) => {
+                e.preventDefault();
+                const token = directResetUrl.split('reset-token=')[1]?.split('&')[0];
+                if (token) {
+                  setResetToken(token);
+                  setMode('reset');
+                  setDirectResetUrl('');
+                  setError('');
+                }
+              }}
+            >
+              Click here to Reset Password Now &rarr;
+            </a>
+          </div>
+        )}
+
+        {mode === 'login' && (
+          <>
+            <input
+              placeholder="Username or Email"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+            />
+            <input
+              placeholder="Password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+            <button disabled={submitting}>{submitting ? 'Signing in...' : 'Login'}</button>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '6px' }}>
+              <button
+                type="button"
+                className="link"
+                style={{ fontSize: '0.82rem' }}
+                onClick={() => { setMode('forgot'); setError(''); setSuccessMsg(''); }}
+              >
+                Forgot password?
+              </button>
+              <button
+                type="button"
+                className="link"
+                style={{ fontSize: '0.82rem' }}
+                onClick={() => { setMode('register'); setError(''); setSuccessMsg(''); }}
+              >
+                Register new account
+              </button>
+            </div>
+          </>
+        )}
+
+        {mode === 'register' && (
+          <>
+            <input
+              placeholder="Username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+            />
+            <input
+              placeholder="Email Address (Required for recovery)"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+            <input
+              placeholder="Password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+            <input
+              placeholder="Confirm Password"
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              required
+            />
+            <button disabled={submitting}>{submitting ? 'Registering...' : 'Register'}</button>
+            <button
+              type="button"
+              className="link"
+              onClick={() => { setMode('login'); setError(''); setSuccessMsg(''); }}
+            >
+              Back to login
+            </button>
+          </>
+        )}
+
+        {mode === 'forgot' && (
+          <>
+            <p style={{ fontSize: '13px', color: '#94a3b8', marginTop: 0, marginBottom: '12px' }}>
+              Enter your registered email address or username. A secure password reset link will be sent to your email.
+            </p>
+            <input
+              placeholder="Registered Email or Username"
+              value={email || username}
+              onChange={(e) => { setEmail(e.target.value); setUsername(e.target.value); }}
+              required
+            />
+            <button disabled={submitting}>{submitting ? 'Sending Link...' : 'Send Reset Link'}</button>
+            <button
+              type="button"
+              className="link"
+              onClick={() => { setMode('login'); setError(''); setSuccessMsg(''); }}
+            >
+              Back to login
+            </button>
+          </>
+        )}
+
+        {mode === 'reset' && (
+          <>
+            <p style={{ fontSize: '13px', color: '#94a3b8', marginTop: 0, marginBottom: '12px' }}>
+              Enter your new password below.
+            </p>
+            <input
+              placeholder="New Password (min. 4 characters)"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={4}
+            />
+            <input
+              placeholder="Confirm New Password"
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              required
+              minLength={4}
+            />
+            <button disabled={submitting}>{submitting ? 'Saving...' : 'Set New Password'}</button>
+            <button
+              type="button"
+              className="link"
+              onClick={() => { setMode('login'); setError(''); setSuccessMsg(''); }}
+            >
+              Cancel and return to login
+            </button>
+          </>
+        )}
 
         <div style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px solid rgba(255,255,255,0.08)', textAlign: 'center' }}>
           <button type="button" className="link" style={{ fontSize: '0.82rem', opacity: 0.8 }} onClick={() => setShowServerConfig(!showServerConfig)}>
@@ -778,6 +1032,7 @@ function Auth({ onLogin }) {
     </div>
   );
 }
+
 
 function PaginationBar({ totalRecords, pageSize, currentPage, onPageChange, onPageSizeChange }) {
   if (!totalRecords || totalRecords <= 0) return null;
@@ -2891,7 +3146,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
   );
 }
 
-function Settings({ settings, setSettings, categories, setCategories, onLogout }) {
+function Settings({ settings, setSettings, categories, setCategories, onLogout, user, setUser }) {
   const [activeTab, setActiveTab] = useState('general');
   const [catType, setCatType] = useState('asset');
   const [newCat, setNewCat] = useState('');
@@ -2905,6 +3160,85 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout }
   const [backingUp, setBackingUp] = useState(false);
   const settingsTabsRef = useRef(null);
   const catTabsRef = useRef(null);
+
+  const [profileUsername, setProfileUsername] = useState(user?.username || '');
+  const [profileEmail, setProfileEmail] = useState(user?.email || '');
+  const [updatingProfile, setUpdatingProfile] = useState(false);
+  const [profileMsg, setProfileMsg] = useState('');
+  const [profileErr, setProfileErr] = useState('');
+
+  const [curPass, setCurPass] = useState('');
+  const [newPass, setNewPass] = useState('');
+  const [confirmPass, setConfirmPass] = useState('');
+  const [changingPass, setChangingPass] = useState(false);
+  const [passMsg, setPassMsg] = useState('');
+  const [passErr, setPassErr] = useState('');
+
+  useEffect(() => {
+    api('/auth/me')
+      .then(res => {
+        if (res?.user) {
+          if (res.user.username) setProfileUsername(res.user.username);
+          if (res.user.email) setProfileEmail(res.user.email);
+          if (setUser) setUser(res.user);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  async function handleUpdateProfile(e) {
+    e.preventDefault();
+    setProfileErr('');
+    setProfileMsg('');
+    setUpdatingProfile(true);
+    try {
+      const res = await api('/auth/update-profile', {
+        method: 'POST',
+        body: JSON.stringify({ username: profileUsername, email: profileEmail })
+      });
+      setProfileMsg(res.message || 'Profile updated successfully!');
+      if (res.token) localStorage.setItem('token', res.token);
+      if (res.user) {
+        localStorage.setItem('user', JSON.stringify(res.user));
+        if (setUser) setUser(res.user);
+      }
+      setTimeout(() => setProfileMsg(''), 4000);
+    } catch (err) {
+      setProfileErr(err.message || 'Failed to update profile');
+    } finally {
+      setUpdatingProfile(false);
+    }
+  }
+
+  async function handleChangePassword(e) {
+    e.preventDefault();
+    setPassErr('');
+    setPassMsg('');
+    if (newPass !== confirmPass) {
+      setPassErr('New passwords do not match');
+      return;
+    }
+    if (newPass.length < 4) {
+      setPassErr('New password must be at least 4 characters');
+      return;
+    }
+    setChangingPass(true);
+    try {
+      const res = await api('/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: curPass, new_password: newPass })
+      });
+      setPassMsg(res.message || 'Password changed successfully!');
+      setCurPass('');
+      setNewPass('');
+      setConfirmPass('');
+      setTimeout(() => setPassMsg(''), 4000);
+    } catch (err) {
+      setPassErr(err.message || 'Failed to change password');
+    } finally {
+      setChangingPass(false);
+    }
+  }
 
   const autoScrollIntoView = (container, btn) => {
     if (!container || !btn) return;
@@ -3041,13 +3375,13 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout }
 
       <div className="settings-tabs-wrapper">
         <div ref={settingsTabsRef} className="settings-tabs">
-          {['general', 'dashboard_layout', 'categories', 'exchange_rates', 'cloud_backups'].map(t => (
+          {['general', 'account_security', 'dashboard_layout', 'categories', 'exchange_rates', 'cloud_backups'].map(t => (
             <button
               key={t}
               className={`pill ${activeTab === t ? 'active' : ''}`}
               onClick={(e) => handleSettingsTabSelect(t, e)}
             >
-              {t.replace('_', ' ').replace(/\b\w/g, l => l.toUpperCase())}
+              {t === 'account_security' ? 'Account & Security' : t.replace('_', ' ').replace(/\b\w/g, l => l.toUpperCase())}
             </button>
           ))}
         </div>
@@ -3237,6 +3571,102 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout }
             </div>
           </div>
         </>
+      )}
+
+      {activeTab === 'account_security' && (
+        <div className="settings-account-panel">
+          <div className="cloud-provider-card" style={{ marginBottom: '20px' }}>
+            <div className="cloud-card-header">
+              <h4 className="cloud-provider-title">👤 Account Profile</h4>
+            </div>
+            <p className="muted" style={{ fontSize: '0.82rem', marginBottom: '14px' }}>
+              Update your username and recovery email address. Your email is required for password reset links and account recovery.
+            </p>
+            {profileMsg && <div style={{ color: '#34d399', fontSize: '13px', marginBottom: '12px', background: 'rgba(52, 211, 153, 0.1)', padding: '8px 12px', borderRadius: '6px' }}>✓ {profileMsg}</div>}
+            {profileErr && <div style={{ color: '#f87171', fontSize: '13px', marginBottom: '12px', background: 'rgba(248, 113, 113, 0.1)', padding: '8px 12px', borderRadius: '6px' }}>{profileErr}</div>}
+            <form onSubmit={handleUpdateProfile}>
+              <div className="cloud-inputs-grid">
+                <label>Username
+                  <input
+                    type="text"
+                    value={profileUsername}
+                    onChange={e => setProfileUsername(e.target.value)}
+                    required
+                  />
+                </label>
+                <label>Email Address (Password Recovery)
+                  <input
+                    type="email"
+                    value={profileEmail}
+                    onChange={e => setProfileEmail(e.target.value)}
+                    placeholder="name@example.com"
+                    required
+                  />
+                </label>
+              </div>
+              <button
+                type="submit"
+                className="cloud-btn primary"
+                disabled={updatingProfile}
+                style={{ marginTop: '14px' }}
+              >
+                {updatingProfile ? 'Saving...' : 'Save Profile Changes'}
+              </button>
+            </form>
+          </div>
+
+          <div className="cloud-provider-card">
+            <div className="cloud-card-header">
+              <h4 className="cloud-provider-title">🔑 Change Password</h4>
+            </div>
+            <p className="muted" style={{ fontSize: '0.82rem', marginBottom: '14px' }}>
+              Enter your current password followed by your desired new password.
+            </p>
+            {passMsg && <div style={{ color: '#34d399', fontSize: '13px', marginBottom: '12px', background: 'rgba(52, 211, 153, 0.1)', padding: '8px 12px', borderRadius: '6px' }}>✓ {passMsg}</div>}
+            {passErr && <div style={{ color: '#f87171', fontSize: '13px', marginBottom: '12px', background: 'rgba(248, 113, 113, 0.1)', padding: '8px 12px', borderRadius: '6px' }}>{passErr}</div>}
+            <form onSubmit={handleChangePassword}>
+              <div className="cloud-inputs-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }}>
+                <label>Current Password
+                  <input
+                    type="password"
+                    value={curPass}
+                    onChange={e => setCurPass(e.target.value)}
+                    placeholder="Current password"
+                    required
+                  />
+                </label>
+                <label>New Password
+                  <input
+                    type="password"
+                    value={newPass}
+                    onChange={e => setNewPass(e.target.value)}
+                    placeholder="Min. 4 characters"
+                    minLength={4}
+                    required
+                  />
+                </label>
+                <label>Confirm New Password
+                  <input
+                    type="password"
+                    value={confirmPass}
+                    onChange={e => setConfirmPass(e.target.value)}
+                    placeholder="Confirm new password"
+                    minLength={4}
+                    required
+                  />
+                </label>
+              </div>
+              <button
+                type="submit"
+                className="cloud-btn primary"
+                disabled={changingPass}
+                style={{ marginTop: '14px' }}
+              >
+                {changingPass ? 'Updating Password...' : 'Update Password'}
+              </button>
+            </form>
+          </div>
+        </div>
       )}
 
       {activeTab === 'cloud_backups' && (
@@ -8576,7 +9006,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
     subscriptions: <Subscriptions settings={s} categories={categories} />,
     insurance: <InsurancePortfolio settings={s} categories={categories} />,
     history: <History settings={s} />,
-    settings: <Settings settings={s} setSettings={setSettings} categories={categories} setCategories={setCategories} onLogout={logout} />,
+    settings: <Settings settings={s} setSettings={setSettings} categories={categories} setCategories={setCategories} onLogout={logout} user={user} setUser={setUser} />,
   };
 
   return (

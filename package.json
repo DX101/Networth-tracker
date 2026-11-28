@@ -30,6 +30,7 @@
     "googleapis": "^181.0.0",
     "html2pdf.js": "^0.14.0",
     "jsonwebtoken": "^9.0.3",
+    "nodemailer": "^10.6.1",
     "react": "latest",
     "react-dom": "latest",
     "recharts": "latest",

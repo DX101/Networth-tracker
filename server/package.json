@@ -13,6 +13,7 @@
     "dotenv": "^16.6.1",
     "express": "^4.21.0",
     "jsonwebtoken": "^9.0.3",
+    "nodemailer": "^6.9.16",
     "sql.js": "^1.11.0"
   }
 }
