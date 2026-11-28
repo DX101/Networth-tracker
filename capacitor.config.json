@@ -3,6 +3,8 @@
   "appName": "NetWorth Tracker",
   "webDir": "client/dist",
   "server": {
+    "url": "https://networth-tracker-dzfc.onrender.com",
+    "cleartext": true,
     "androidScheme": "https"
   }
 }
