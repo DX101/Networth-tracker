@@ -39,6 +39,20 @@ async function initDb() {
   return _db;
 }
 
+/** Re-reads DB_PATH from disk into sql.js in-memory database */
+async function reloadDb() {
+  const SQL = await initSqlJs();
+  if (fs.existsSync(DB_PATH) && fs.statSync(DB_PATH).size > 0) {
+    _rawDb = new SQL.Database(fs.readFileSync(DB_PATH));
+  } else {
+    _rawDb = new SQL.Database();
+  }
+  _db = wrapDb();
+  initSchema(_db);
+  console.log('[DB] Database reloaded into memory successfully from disk.');
+  return _db;
+}
+
 /** Synchronous getter — use only after initDb() has resolved. */
 function getDb() {
   if (!_db) throw new Error('Database not initialised. Call initDb() first.');
@@ -724,4 +738,4 @@ function seedDefaultCategories(db) {
     '10 asset, 5 liability, 7 income, 12 expense, 8 investment, 9 transfer');
 }
 
-module.exports = { initDb, getDb, ensureBudgetColumns, ensureSnapshotColumns, ensureInvestmentColumns, ensureSettingsColumns, ensureCashflowColumns, ensureCategoriesColumns, ensureInsuranceTable, ensureUserColumns, DB_PATH };
+module.exports = { initDb, reloadDb, getDb, ensureBudgetColumns, ensureSnapshotColumns, ensureInvestmentColumns, ensureSettingsColumns, ensureCashflowColumns, ensureCategoriesColumns, ensureInsuranceTable, ensureUserColumns, DB_PATH };

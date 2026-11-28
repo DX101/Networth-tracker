@@ -4,7 +4,7 @@ const fs = require('fs');
 const { google } = require('googleapis');
 const { Dropbox } = require('dropbox');
 const jwt = require('jsonwebtoken');
-const { getDb, DB_PATH } = require('../db');
+const { getDb, reloadDb, DB_PATH } = require('../db');
 const { JWT_SECRET } = require('../middleware/auth');
 
 function resolveUserId(req) {
@@ -115,9 +115,36 @@ router.post('/upload/google', async (req, res) => {
       media: media,
       fields: 'id'
     });
+
+    // Also update or create networth-live.db so sync stays fresh
+    try {
+      const liveList = await drive.files.list({
+        q: "name = 'networth-live.db' and trashed = false",
+        pageSize: 1,
+        fields: 'files(id, name)'
+      });
+      const liveExisting = liveList?.data?.files?.[0];
+      if (liveExisting) {
+        await drive.files.update({
+          fileId: liveExisting.id,
+          media: { mimeType: 'application/octet-stream', body: fs.createReadStream(DB_PATH) }
+        });
+      } else {
+        await drive.files.create({
+          resource: { name: 'networth-live.db' },
+          media: { mimeType: 'application/octet-stream', body: fs.createReadStream(DB_PATH) },
+          fields: 'id'
+        });
+      }
+    } catch (_) {}
     
     res.json({ success: true, fileId: file.data.id });
   } catch (err) {
+    console.error('Google Drive backup error:', err.message);
+    const msg = err.message || '';
+    if (msg.includes('invalid_grant')) {
+      return res.status(401).json({ error: 'Google Drive authorization expired. Please click "Reconnect" under Cloud Integrations to authorize again.' });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -129,7 +156,7 @@ router.post('/restore/google', async (req, res) => {
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
     const listRes = await drive.files.list({
-      q: "name contains 'networth-backup-' and trashed = false",
+      q: "(name = 'networth-live.db' or name contains 'networth-backup-') and trashed = false",
       orderBy: 'createdTime desc',
       pageSize: 10,
       fields: 'files(id, name, createdTime, size)'
@@ -140,7 +167,11 @@ router.post('/restore/google', async (req, res) => {
       return res.status(404).json({ error: 'No backups found in Google Drive.' });
     }
 
-    const targetFile = req.body && req.body.fileId ? files.find(f => f.id === req.body.fileId) : files[0];
+    // Prefer networth-live.db if present, or specified fileId, or latest backup file
+    const targetFile = req.body && req.body.fileId
+      ? files.find(f => f.id === req.body.fileId)
+      : (files.find(f => f.name === 'networth-live.db') || files[0]);
+
     if (!targetFile) {
       return res.status(404).json({ error: 'Specified backup file not found.' });
     }
@@ -166,8 +197,16 @@ router.post('/restore/google', async (req, res) => {
     fs.copyFileSync(destPath, DB_PATH);
     fs.unlinkSync(destPath);
 
+    // CRITICAL: Reload in-memory sql.js database so new data is live immediately
+    await reloadDb();
+
     res.json({ success: true, restoredFile: targetFile.name, createdTime: targetFile.createdTime });
   } catch (err) {
+    console.error('Google Drive restore error:', err.message);
+    const msg = err.message || '';
+    if (msg.includes('invalid_grant')) {
+      return res.status(401).json({ error: 'Google Drive authorization expired. Please click "Reconnect" under Cloud Integrations to authorize again.' });
+    }
     res.status(500).json({ error: err.message });
   }
 });
@@ -320,6 +359,9 @@ router.post('/restore/dropbox', async (req, res) => {
     }
 
     fs.writeFileSync(DB_PATH, fileBinary);
+
+    // CRITICAL: Reload in-memory database so restored data is live immediately
+    await reloadDb();
 
     res.json({ success: true, restoredFile: targetFile.name, modified: targetFile.client_modified });
   } catch (err) {
