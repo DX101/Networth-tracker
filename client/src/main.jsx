@@ -3545,28 +3545,35 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                     </a>
                   </div>
                 )}
-                <button 
-                  className="secondary about-check-btn" 
-                  style={{ fontSize: '12px', padding: '6px 12px', height: '32px', minHeight: '32px' }}
-                  disabled={checkingUpdate || updateStatus?.status === 'downloading'}
-                  onClick={async () => {
-                    if (!window.electronAPI?.checkForUpdates) {
-                      alert('Manual update checks are only available inside the installed desktop application.');
-                      return;
-                    }
-                    setCheckingUpdate(true);
-                    setUpdateStatus({ status: 'checking' });
-                    try {
-                      await window.electronAPI.checkForUpdates();
-                    } catch (e) {
-                      setUpdateStatus({ status: 'error', error: e.message });
-                    } finally {
-                      setCheckingUpdate(false);
-                    }
-                  }}
-                >
-                  {checkingUpdate || updateStatus?.status === 'checking' ? 'Checking...' : 'Check for Updates'}
-                </button>
+                {window.electronAPI?.checkForUpdates ? (
+                  <button 
+                    className="secondary about-check-btn" 
+                    style={{ fontSize: '12px', padding: '6px 12px', height: '32px', minHeight: '32px' }}
+                    disabled={checkingUpdate || updateStatus?.status === 'downloading'}
+                    onClick={async () => {
+                      setCheckingUpdate(true);
+                      setUpdateStatus({ status: 'checking' });
+                      try {
+                        await window.electronAPI.checkForUpdates();
+                      } catch (e) {
+                        setUpdateStatus({ status: 'error', error: e.message });
+                      } finally {
+                        setCheckingUpdate(false);
+                      }
+                    }}
+                  >
+                    {checkingUpdate || updateStatus?.status === 'checking' ? 'Checking...' : 'Check for Updates'}
+                  </button>
+                ) : (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <span 
+                      style={{ fontSize: '0.78rem', padding: '5px 12px', borderRadius: '12px', background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.3)', cursor: 'pointer' }}
+                      onClick={() => alert('☁️ Cloud Live-Sync Active!\n\nYour mobile app loads live from Render. Any future update or feature added to the app appears on your phone automatically on every launch with zero downloads required.')}
+                    >
+                      ☁️ Live Auto-Updated
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           </div>
