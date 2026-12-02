@@ -3126,18 +3126,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
       <div className="overview-head">
         <div>
           <p className="eyebrow">Overview</p>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <h1>Dashboard</h1>
-            <button
-              type="button"
-              className={`privacy-btn ${isPrivacyActive(settings) ? 'privacy-active' : ''}`}
-              onClick={settings?.togglePrivacy}
-              title={isPrivacyActive(settings) ? "Click to show amounts (Privacy Mode ON)" : "Click to hide amounts (Privacy Mode OFF)"}
-            >
-              {isPrivacyActive(settings) ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />}
-              <span>{isPrivacyActive(settings) ? 'Hidden' : 'Hide'}</span>
-            </button>
-          </div>
+          <h1>Dashboard</h1>
           <p className="muted">Track net worth, assets, liabilities, cash flow, investments and budget health.</p>
         </div>
 
