@@ -1004,7 +1004,7 @@ main {
 .recent-activity-head {
   display: flex;
   justify-content: space-between;
-  align-items: flex-end;
+  align-items: center;
   gap: 12px;
   margin-bottom: 12px;
 }
@@ -4136,15 +4136,18 @@ button:disabled {
   background: rgba(30, 41, 59, 0.9);
   border: 1px solid rgba(148, 163, 184, 0.35);
   color: #f8fafc;
-  font-size: 16px;
-  font-weight: bold;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   padding: 0;
-  line-height: 1;
+  line-height: 0;
   transition: all 0.15s ease;
+}
+
+.table-nav-arrow-btn svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .table-nav-arrow-btn:active,

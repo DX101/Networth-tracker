@@ -395,7 +395,9 @@ function TableScrollHintBar({ onScrollLeft, onScrollRight }) {
           title="Scroll table left"
           aria-label="Scroll left"
         >
-          ‹
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
         </button>
         <button
           type="button"
@@ -404,7 +406,9 @@ function TableScrollHintBar({ onScrollLeft, onScrollRight }) {
           title="Scroll table right"
           aria-label="Scroll right"
         >
-          ›
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
         </button>
       </div>
     </div>
@@ -729,7 +733,9 @@ function RecentCashFlow({ rows, settings, compact = false, onEdit, onDelete }) {
               title="Scroll Left"
               aria-label="Scroll Left"
             >
-              ‹
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="15 18 9 12 15 6" />
+              </svg>
             </button>
             <button
               type="button"
@@ -738,7 +744,9 @@ function RecentCashFlow({ rows, settings, compact = false, onEdit, onDelete }) {
               title="Scroll Right"
               aria-label="Scroll Right"
             >
-              ›
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
             </button>
           </div>
         )}
