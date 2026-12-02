@@ -3,7 +3,8 @@ require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') }
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const { initDb } = require('./db');
+const { initDb, DB_PATH } = require('./db');
+const { startCloudSyncScheduler } = require('./gdrive-sync');
 const { authMiddleware } = require('./middleware/auth');
 
 const assetsRoutes = require('./routes/assets');
@@ -31,6 +32,11 @@ app.use(cors({
   credentials: true,
 }));
 app.use(express.json());
+
+// Fast health check endpoint (no auth/DB lock)
+app.get('/api/health', (req, res) => {
+  res.json({ ok: true, timestamp: Date.now() });
+});
 
 // Public auth routes (no middleware)
 app.use('/api/auth', authRoutes);
@@ -73,6 +79,7 @@ app.get('*', (req, res, next) => {
 
 // Initialise DB then start listening
 initDb().then(() => {
+  startCloudSyncScheduler(DB_PATH);
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT} (accessible locally and on LAN)`);
   });

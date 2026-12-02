@@ -44,18 +44,212 @@ const DEFAULT_CATEGORIES = {
   transfer: ['Transfer', 'Trading Account Fund', 'Stock Broker Deposit', 'Investment Deposit', 'ATM Cash Withdrawal', 'Wallet Top-up', 'Credit Card Payment', 'Savings Transfer', 'Other Transfer']
 };
 
+function parseSafeDate(val) {
+  if (!val) return null;
+  const d = new Date(val);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function showToast(msg, type = 'info') {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('app:toast', { detail: { id: Date.now() + Math.random(), msg: String(msg), type } }));
+}
+
+// On Windows Electron, native window.alert() can freeze Chromium input focus; route alerts to non-blocking toasts
+if (typeof window !== 'undefined' && window.electronAPI?.isElectron) {
+  window.alert = (msg) => {
+    const str = String(msg || '');
+    const lower = str.toLowerCase();
+    const type = (lower.includes('fail') || lower.includes('error') || lower.includes('expired')) ? 'error'
+      : (str.includes('✓') || lower.includes('success')) ? 'success' : 'info';
+    showToast(str, type);
+  };
+}
+
+const OFFLINE_QUEUE_KEY = 'networth_offline_queue_v1';
+const OFFLINE_CACHE_PREFIX = 'networth_cache_v1_';
+
+function getOfflineQueue() {
+  try {
+    return JSON.parse(localStorage.getItem(OFFLINE_QUEUE_KEY) || '[]');
+  } catch (_) {
+    return [];
+  }
+}
+
+function saveOfflineQueue(queue) {
+  try {
+    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+    window.dispatchEvent(new CustomEvent('offline:queue-changed', { detail: { count: queue.length } }));
+  } catch (_) {}
+}
+
+function getCachedApiData(path) {
+  try {
+    const raw = localStorage.getItem(OFFLINE_CACHE_PREFIX + path);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function setCachedApiData(path, data) {
+  try {
+    if (data !== undefined && data !== null) {
+      localStorage.setItem(OFFLINE_CACHE_PREFIX + path, JSON.stringify(data));
+    }
+  } catch (_) {}
+}
+
+function mergeOfflineQueueIntoGet(path, baseData) {
+  const queue = getOfflineQueue();
+  if (!queue.length) return baseData;
+  if (path === '/cashflow' && Array.isArray(baseData)) {
+    let merged = [...baseData];
+    for (const item of queue) {
+      if (item.path === '/cashflow' && item.method === 'POST' && item.body) {
+        merged.unshift({
+          ...item.body,
+          id: item.tempId,
+          _offlineQueued: true
+        });
+      }
+    }
+    return merged;
+  }
+  if (path === '/assets' && Array.isArray(baseData)) {
+    const cloned = baseData.map(a => ({ ...a }));
+    for (const item of queue) {
+      if (item.path === '/cashflow' && item.method === 'POST' && item.body && item.body.adjust_balance !== false) {
+        const amt = Number(item.body.amount || 0);
+        const acc = cloned.find(a => Number(a.id) === Number(item.body.account_id));
+        const toAcc = cloned.find(a => Number(a.id) === Number(item.body.to_account_id));
+        if (item.body.type === 'expense' && acc) acc.current_value = Number(acc.current_value || 0) - amt;
+        if (item.body.type === 'income' && acc) acc.current_value = Number(acc.current_value || 0) + amt;
+        if (item.body.type === 'transfer') {
+          if (acc) acc.current_value = Number(acc.current_value || 0) - amt;
+          if (toAcc) toAcc.current_value = Number(toAcc.current_value || 0) + amt;
+        }
+      }
+    }
+    return cloned;
+  }
+  return baseData;
+}
+
+let isFlushingOffline = false;
+async function flushOfflineQueue() {
+  if (isFlushingOffline || typeof window === 'undefined') return { synced: 0, remaining: getOfflineQueue().length };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { synced: 0, remaining: getOfflineQueue().length };
+  }
+  const queue = getOfflineQueue();
+  if (queue.length === 0) return { synced: 0, remaining: 0 };
+
+  isFlushingOffline = true;
+  let synced = 0;
+  const remaining = [];
+  const token = localStorage.getItem('token');
+  const baseUrl = getApiBase();
+
+  try {
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 12000);
+        const res = await fetch(`${baseUrl}${item.path}`, {
+          method: item.method,
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: item.body ? JSON.stringify(item.body) : undefined
+        });
+        clearTimeout(tid);
+        if (res.ok) {
+          synced++;
+        } else if (res.status >= 400 && res.status < 500) {
+          // Validation / auth error — drop or stop on 401
+          if (res.status === 401) {
+            remaining.push(...queue.slice(i));
+            break;
+          }
+        } else {
+          remaining.push(...queue.slice(i));
+          break;
+        }
+      } catch (_) {
+        remaining.push(...queue.slice(i));
+        break;
+      }
+    }
+    saveOfflineQueue(remaining);
+    if (synced > 0) {
+      // Trigger server-side cloud sync once offline mutations reach the server
+      try {
+        await fetch(`${baseUrl}/backup/sync-pending`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+        });
+      } catch (_) {}
+      window.dispatchEvent(new CustomEvent('offline:synced', { detail: { synced, remaining: remaining.length } }));
+      showToast(`✓ Synced ${synced} offline transaction${synced > 1 ? 's' : ''} to server & cloud!`, 'success');
+    }
+  } finally {
+    isFlushingOffline = false;
+  }
+  return { synced, remaining: remaining.length };
+}
+
 async function api(path, options = {}) {
   const token = localStorage.getItem('token');
   const baseUrl = getApiBase();
+  const method = (options.method || 'GET').toUpperCase();
+  const isQueueableWrite = ['POST', 'PUT', 'DELETE'].includes(method) && (
+    path.startsWith('/cashflow') || path.startsWith('/assets') || path.startsWith('/liabilities') ||
+    path.startsWith('/investments') || path.startsWith('/budgets') || path.startsWith('/goals') ||
+    path.startsWith('/subscriptions') || path.startsWith('/insurance')
+  );
+
+  const handleOfflineFallback = () => {
+    if (method === 'GET') {
+      const cached = getCachedApiData(path);
+      if (cached !== null) {
+        return mergeOfflineQueueIntoGet(path, cached);
+      }
+    }
+    if (isQueueableWrite) {
+      let parsedBody = null;
+      try { parsedBody = options.body ? JSON.parse(options.body) : null; } catch (_) {}
+      const queue = getOfflineQueue();
+      const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      queue.push({ id: tempId, tempId, path, method, body: parsedBody, createdAt: new Date().toISOString() });
+      saveOfflineQueue(queue);
+      return { ...(parsedBody || {}), id: tempId, _offlineQueued: true };
+    }
+    return null;
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const offlineRes = handleOfflineFallback();
+    if (offlineRes !== null) return offlineRes;
+  }
+
   let res;
+  const controller = !options.signal ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), options.timeoutMs || 15000) : null;
   try {
     res = await fetch(`${baseUrl}${path}`, {
       ...options,
+      ...(controller ? { signal: controller.signal } : {}),
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) }
     });
   } catch (netErr) {
+    if (timeoutId) clearTimeout(timeoutId);
+    const offlineRes = handleOfflineFallback();
+    if (offlineRes !== null) return offlineRes;
     throw new Error(`Cannot reach server at ${baseUrl}. Please check your connection and Server Settings.`);
   }
+  if (timeoutId) clearTimeout(timeoutId);
 
   const text = await res.text();
   let data = null;
@@ -78,7 +272,14 @@ async function api(path, options = {}) {
         window.dispatchEvent(new Event('auth:expired'));
       }
     }
-    throw new Error((data && data.error) || res.statusText || 'Request failed');
+    const err = new Error((data && data.error) || res.statusText || 'Request failed');
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  if (method === 'GET' && data !== null) {
+    setCachedApiData(path, data);
+    return mergeOfflineQueueIntoGet(path, data);
   }
   return data;
 }
@@ -2515,7 +2716,12 @@ function Dashboard({ settings, categories }) {
     });
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    load();
+    const onSynced = () => load();
+    window.addEventListener('offline:synced', onSynced);
+    return () => window.removeEventListener('offline:synced', onSynced);
+  }, []);
 
   const totals = useMemo(() => {
     const dA = data.assets.reduce((s, x) => s + convertValue(x.current_value, x.currency, settings), 0);
@@ -2541,10 +2747,15 @@ function Dashboard({ settings, categories }) {
 
   const networthChart = useMemo(() => {
     const datesSet = new Set();
-    data.assets.forEach(e => { if (e.date_added) datesSet.add(e.date_added.slice(0, 10)); });
-    data.liabilities.forEach(e => { if (e.date_added) datesSet.add(e.date_added.slice(0, 10)); });
-    data.investments.forEach(e => { if (e.buy_date) datesSet.add(e.buy_date.slice(0, 10)); });
-    data.cashflow.forEach(e => { if (e.date) datesSet.add(e.date.slice(0, 10)); });
+    const addDate = (raw) => {
+      if (!raw || typeof raw !== 'string') return;
+      const slice = raw.slice(0, 10);
+      if (parseSafeDate(slice)) datesSet.add(slice);
+    };
+    data.assets.forEach(e => addDate(e.date_added));
+    data.liabilities.forEach(e => addDate(e.date_added));
+    data.investments.forEach(e => addDate(e.buy_date));
+    data.cashflow.forEach(e => addDate(e.date));
     
     let allDates = Array.from(datesSet).sort((a, b) => a.localeCompare(b));
     if (allDates.length === 0) return [];
@@ -2554,10 +2765,10 @@ function Dashboard({ settings, categories }) {
     const itemsByDate = {};
     for (const d of allDates) itemsByDate[d] = { a: [], l: [], i: [], cf: [] };
     
-    data.assets.forEach(e => { if (e.date_added) itemsByDate[e.date_added.slice(0, 10)].a.push(e); });
-    data.liabilities.forEach(e => { if (e.date_added) itemsByDate[e.date_added.slice(0, 10)].l.push(e); });
-    data.investments.forEach(e => { if (e.buy_date) itemsByDate[e.buy_date.slice(0, 10)].i.push(e); });
-    data.cashflow.forEach(e => { if (e.date) itemsByDate[e.date.slice(0, 10)].cf.push(e); });
+    data.assets.forEach(e => { const k = e.date_added?.slice(0, 10); if (k && itemsByDate[k]) itemsByDate[k].a.push(e); });
+    data.liabilities.forEach(e => { const k = e.date_added?.slice(0, 10); if (k && itemsByDate[k]) itemsByDate[k].l.push(e); });
+    data.investments.forEach(e => { const k = e.buy_date?.slice(0, 10); if (k && itemsByDate[k]) itemsByDate[k].i.push(e); });
+    data.cashflow.forEach(e => { const k = e.date?.slice(0, 10); if (k && itemsByDate[k]) itemsByDate[k].cf.push(e); });
 
     for (const d of allDates) {
       const items = itemsByDate[d];
@@ -2574,7 +2785,8 @@ function Dashboard({ settings, categories }) {
 
     const now = new Date();
     const filteredDates = allDates.filter(d => {
-      const dateObj = new Date(d);
+      const dateObj = parseSafeDate(d);
+      if (!dateObj) return false;
       if (networthPeriod === 'week') {
         const limit = new Date(now); limit.setDate(now.getDate() - 7 * 12);
         return dateObj >= limit;
@@ -2588,8 +2800,10 @@ function Dashboard({ settings, categories }) {
         const limit = new Date(now); limit.setMonth(now.getMonth() - 6);
         return dateObj >= limit;
       } else if (networthPeriod === 'custom') {
-        if (networthDates.start && dateObj < new Date(networthDates.start)) return false;
-        if (networthDates.end && dateObj > new Date(networthDates.end)) return false;
+        const sD = parseSafeDate(networthDates.start);
+        const eD = parseSafeDate(networthDates.end);
+        if (sD && dateObj < sD) return false;
+        if (eD && dateObj > eD) return false;
       }
       return true;
     });
@@ -2609,7 +2823,8 @@ function Dashboard({ settings, categories }) {
     if (networthPeriod === 'week') {
        const byWeek = {};
        for (const d of filteredDates) {
-         const dObj = new Date(d);
+         const dObj = parseSafeDate(d);
+         if (!dObj) continue;
          const day = dObj.getDay();
          const monday = new Date(dObj);
          monday.setDate(dObj.getDate() - (day === 0 ? 6 : day - 1));
@@ -2625,7 +2840,8 @@ function Dashboard({ settings, categories }) {
     const grouped = {};
     for (const cf of data.cashflow) {
       if (!cf.date) continue;
-      const d = new Date(cf.date);
+      const d = parseSafeDate(cf.date);
+      if (!d) continue;
       let key = '';
 
       if (cashflowPeriod === 'week') {
@@ -2638,8 +2854,10 @@ function Dashboard({ settings, categories }) {
       } else {
         // 10days, 30days, custom
         if (cashflowPeriod === 'custom') {
-          if (cashflowDates.start && new Date(cf.date) < new Date(cashflowDates.start)) continue;
-          if (cashflowDates.end && new Date(cf.date) > new Date(cashflowDates.end)) continue;
+          const sD = parseSafeDate(cashflowDates.start);
+          const eD = parseSafeDate(cashflowDates.end);
+          if (sD && d < sD) continue;
+          if (eD && d > eD) continue;
         }
         key = cf.date.slice(0, 10);
       }
@@ -3158,8 +3376,19 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
   const [updateStatus, setUpdateStatus] = useState(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState(null);
   const settingsTabsRef = useRef(null);
   const catTabsRef = useRef(null);
+
+  const loadCloudStatus = () => {
+    api('/backup/status').then(res => {
+      if (res?.success) setCloudSyncStatus(res);
+    }).catch(() => {});
+  };
+
+  useEffect(() => {
+    loadCloudStatus();
+  }, []);
 
   const [profileUsername, setProfileUsername] = useState(user?.username || '');
   const [profileEmail, setProfileEmail] = useState(user?.email || '');
@@ -3713,11 +3942,31 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                     onClick={async () => {
                       setBackingUp(true);
                       try {
-                        const res = await api('/backup/upload/google', { method: 'POST' });
-                        if (res.success) alert('✓ Backup successful! Database backed up to Google Drive.');
-                        else alert('Backup failed: ' + (res.error || 'Unknown error'));
+                        await flushOfflineQueue();
+                        const res = await api('/backup/upload/google', { method: 'POST', body: JSON.stringify({}) });
+                        if (res.success) {
+                          loadCloudStatus();
+                          const prunedNote = res.pruned > 0 ? ` (${res.pruned} older backup${res.pruned > 1 ? 's' : ''} cleaned up)` : '';
+                          showToast(`✓ Backup successful! Database synced to Google Drive${prunedNote}.`, 'success');
+                        } else {
+                          showToast('Backup failed: ' + (res.error || 'Unknown error'), 'error');
+                        }
                       } catch (err) {
-                        alert('Backup failed: ' + err.message);
+                        if (err.data?.cloudNewer) {
+                          const restoreFirst = window.confirm(
+                            `${err.message}\n\nClick OK to Restore Latest from Google Drive first (recommended so newer transactions are not erased), or Cancel to abort.`
+                          );
+                          if (restoreFirst) {
+                            const rRes = await api('/backup/restore/google', { method: 'POST' });
+                            if (rRes.success) {
+                              showToast(`✓ Restored latest from ${rRes.restoredFile}! Reloading...`, 'success');
+                              setTimeout(() => window.location.reload(), 900);
+                              return;
+                            }
+                          }
+                        } else {
+                          showToast('Backup failed: ' + err.message, 'error');
+                        }
                       } finally {
                         setBackingUp(false);
                       }
@@ -3730,11 +3979,11 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                       try {
                         const res = await api('/backup/restore/google', { method: 'POST' });
                         if (res.success) {
-                          alert(`Restored successfully from ${res.restoredFile}! Reloading...`);
-                          window.location.reload();
+                          showToast(`✓ Restored successfully from ${res.restoredFile}! Reloading...`, 'success');
+                          setTimeout(() => window.location.reload(), 800);
                         }
                       } catch (err) {
-                        alert(`Restore failed: ${err.message}`);
+                        showToast(`Restore failed: ${err.message}`, 'error');
                       }
                     }
                   }}>Restore Latest</button>
@@ -3750,6 +3999,18 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                 </>
               )}
             </div>
+            {settings.gdrive_refresh_token && (
+              <div style={{ marginTop: '12px', padding: '10px 12px', borderRadius: '8px', background: 'rgba(15, 23, 42, 0.7)', border: '1px solid rgba(51, 65, 85, 0.6)', fontSize: '0.78rem', color: '#94a3b8', display: 'flex', flexWrap: 'wrap', gap: '12px', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>⏱️ <strong>Auto-Backup:</strong> Runs every 1 hour &amp; keeps latest {cloudSyncStatus?.maxRetainedBackups || 10} backups (old backups auto-pruned)</span>
+                <span style={{ color: cloudSyncStatus?.hasPendingSync ? '#fbbf24' : '#34d399' }}>
+                  {cloudSyncStatus?.hasPendingSync
+                    ? '⏳ Pending offline sync (will upload automatically when online)'
+                    : cloudSyncStatus?.lastSyncAt
+                    ? `✓ Last synced: ${new Date(cloudSyncStatus.lastSyncAt).toLocaleString()}`
+                    : '✓ Auto-sync active'}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="cloud-provider-card">
@@ -7281,7 +7542,12 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
     }
   };
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    load();
+    const onSynced = () => load();
+    window.addEventListener('offline:synced', onSynced);
+    return () => window.removeEventListener('offline:synced', onSynced);
+  }, []);
 
   const availableCategories = useMemo(() => {
     const cats = new Set();
@@ -7296,13 +7562,29 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
       if (Number(tx.account_id) !== accId && Number(tx.to_account_id) !== accId) return false;
     }
     if (categoryFilter !== 'all' && tx.category !== categoryFilter) return false;
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase();
-      const desc = (tx.description || '').toLowerCase();
-      const cat = (tx.category || '').toLowerCase();
-      const acc = (tx.account_name || '').toLowerCase();
-      const toAcc = (tx.to_account_name || '').toLowerCase();
-      if (!desc.includes(term) && !cat.includes(term) && !acc.includes(term) && !toAcc.includes(term)) return false;
+    const rawTerm = (searchTerm || '').trim().toLowerCase();
+    if (rawTerm) {
+      const tokens = rawTerm.split(/\s+/).filter(Boolean);
+      const formattedDate = tx.date ? String(formatDate(tx.date, settings) || '').toLowerCase() : '';
+      const monthName = (() => {
+        const d = parseSafeDate(tx.date);
+        return d ? d.toLocaleString('default', { month: 'short', year: 'numeric' }).toLowerCase() : '';
+      })();
+      const formattedAmt = String(money(tx.amount, settings) || '').toLowerCase();
+      const rawAmt = String(tx.amount ?? '').toLowerCase();
+      const haystack = [
+        tx.description || '',
+        tx.category || '',
+        tx.type || '',
+        tx.account_name || '',
+        tx.to_account_name || '',
+        tx.date || '',
+        formattedDate,
+        monthName,
+        rawAmt,
+        formattedAmt
+      ].join(' ').toLowerCase();
+      if (!tokens.every(tok => haystack.includes(tok))) return false;
     }
     return true;
   });
@@ -7324,12 +7606,17 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
   const netCashflow = totalIncome - totalExpense;
 
   const handleSave = async (form) => {
-    if (form.id) {
-      await api(`/cashflow/${form.id}`, { method: 'PUT', body: JSON.stringify(form) });
-      setNotification('Transaction updated successfully!');
+    let res;
+    if (form.id && !String(form.id).startsWith('offline_')) {
+      res = await api(`/cashflow/${form.id}`, { method: 'PUT', body: JSON.stringify(form) });
+      setNotification(res?._offlineQueued ? 'Updated offline — will sync automatically when connected!' : 'Transaction updated successfully!');
     } else {
-      await api('/cashflow', { method: 'POST', body: JSON.stringify(form) });
-      setNotification(form.type === 'transfer' ? 'Fund transfer recorded and account balances updated!' : 'Transaction recorded successfully!');
+      res = await api('/cashflow', { method: 'POST', body: JSON.stringify(form) });
+      if (res?._offlineQueued) {
+        setNotification('Transaction saved offline! Visible now and will auto-sync when internet returns.');
+      } else {
+        setNotification(form.type === 'transfer' ? 'Fund transfer recorded and account balances updated!' : 'Transaction recorded successfully!');
+      }
     }
     setEditingTx(null);
     await load();
@@ -7560,7 +7847,14 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
                   </td>
                   <td style={{ padding: '12px 14px', fontWeight: 500 }}>{tx.category}</td>
                   <td style={{ padding: '12px 14px' }}>
-                    <div style={{ color: '#f8fafc', fontWeight: 500 }}>{tx.description || '-'}</div>
+                    <div style={{ color: '#f8fafc', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                      <span>{tx.description || '-'}</span>
+                      {(tx._offlineQueued || String(tx.id).startsWith('offline_')) && (
+                        <span style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '10px', background: 'rgba(245, 158, 11, 0.18)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.35)' }}>
+                          ⏳ Pending Sync
+                        </span>
+                      )}
+                    </div>
                     {tx.type === 'transfer' ? (
                       <div style={{ marginTop: '3px', fontSize: '11px', color: '#38bdf8' }}>
                         <span style={{ color: '#94a3b8' }}>From:</span> <strong>{tx.account_name || 'Account'}</strong> ➔ <span style={{ color: '#94a3b8' }}>To:</span> <strong>{tx.to_account_name || 'Account'}</strong>
@@ -8660,6 +8954,85 @@ function CsvImporter({ onCancel, onComplete }) {
   );
 }
 
+function ToastContainer() {
+  const [toasts, setToasts] = useState([]);
+
+  useEffect(() => {
+    const onToast = (e) => {
+      const detail = e.detail;
+      if (!detail?.msg) return;
+      setToasts(prev => [...prev.slice(-3), detail]);
+      setTimeout(() => {
+        setToasts(prev => prev.filter(t => t.id !== detail.id));
+      }, 4500);
+    };
+    window.addEventListener('app:toast', onToast);
+    return () => window.removeEventListener('app:toast', onToast);
+  }, []);
+
+  if (toasts.length === 0) return null;
+  return (
+    <div style={{ position: 'fixed', bottom: '76px', right: '16px', zIndex: 99999, display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '360px', pointerEvents: 'none' }}>
+      {toasts.map(t => (
+        <div
+          key={t.id}
+          style={{
+            pointerEvents: 'auto',
+            padding: '10px 14px',
+            borderRadius: '10px',
+            fontSize: '13px',
+            fontWeight: 500,
+            boxShadow: '0 10px 30px rgba(0,0,0,0.45)',
+            background: t.type === 'error' ? '#450a0a' : t.type === 'success' ? '#064e3b' : '#0f172a',
+            border: `1px solid ${t.type === 'error' ? '#f87171' : t.type === 'success' ? '#10b981' : '#38bdf8'}`,
+            color: '#f8fafc',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '10px'
+          }}
+        >
+          <span>{t.msg}</span>
+          <button
+            type="button"
+            onClick={() => setToasts(prev => prev.filter(x => x.id !== t.id))}
+            style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: '16px', padding: 0, lineHeight: 1 }}
+          >
+            ×
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+class AppErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMsg: '' };
+  }
+  static getDerivedStateFromError(error) {
+    return { hasError: true, errorMsg: error?.message || 'Unexpected UI error' };
+  }
+  componentDidCatch(err) {
+    console.error('App render error caught:', err);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: '#020617', color: '#f8fafc', padding: '24px' }}>
+          <div style={{ maxWidth: '420px', background: '#0f172a', border: '1px solid #334155', borderRadius: '16px', padding: '24px', textAlign: 'center' }}>
+            <h2 style={{ marginTop: 0 }}>Something hit a snag</h2>
+            <p style={{ color: '#94a3b8', fontSize: '13px' }}>{this.state.errorMsg}</p>
+            <button onClick={() => window.location.reload()} style={{ marginTop: '12px' }}>Reload NetWorth Tracker</button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function App() {
   const [user, setUser] = useState(JSON.parse(localStorage.getItem('user') || 'null'));
   const [view, setView] = useState('dashboard');
@@ -8668,9 +9041,56 @@ function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(typeof window !== 'undefined' ? window.innerWidth <= 768 : false);
   const [showCsvImport, setShowCsvImport] = useState(false);
   const [statementAsset, setStatementAsset] = useState(null);
+  const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine !== false : true);
+  const [offlineQueueCount, setOfflineQueueCount] = useState(() => getOfflineQueue().length);
+  const [downloadedUpdate, setDownloadedUpdate] = useState(null);
   const mobileNavRef = useRef(null);
   const touchStartX = useRef(0);
   const touchStartY = useRef(0);
+
+  // Listen for online/offline transitions and auto-sync offline queued transactions
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true);
+      flushOfflineQueue();
+    };
+    const onOffline = () => setIsOnline(false);
+    const onQueueChanged = (e) => setOfflineQueueCount(e.detail?.count ?? getOfflineQueue().length);
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('offline:queue-changed', onQueueChanged);
+
+    // Periodic safety flush if online and offline items exist
+    const syncTimer = setInterval(() => {
+      if (navigator.onLine !== false && getOfflineQueue().length > 0) {
+        flushOfflineQueue();
+      }
+    }, 20000);
+
+    // Initial check on mount
+    if (navigator.onLine !== false && getOfflineQueue().length > 0) {
+      setTimeout(() => flushOfflineQueue(), 1500);
+    }
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('offline:queue-changed', onQueueChanged);
+      clearInterval(syncTimer);
+    };
+  }, []);
+
+  // Non-blocking Desktop update ready listener
+  useEffect(() => {
+    if (window.electronAPI?.onUpdateStatus) {
+      return window.electronAPI.onUpdateStatus((info) => {
+        if (info?.status === 'downloaded') {
+          setDownloadedUpdate(info);
+        }
+      });
+    }
+  }, []);
 
   // Auto-redirect to login when authentication expires or becomes invalid
   useEffect(() => {
@@ -8733,11 +9153,16 @@ const [privacyMode, setPrivacyMode] = useState(() => {
   };
 
   useEffect(() => {
-    if (!user) return;
+    if (!user?.id) return;
+
+    let loadedCurrency = 'INR';
 
     // 1. Load user settings and categories immediately
     api('/settings').then((data) => {
-      if (data?.settings) setSettings(data.settings || { currency: 'INR', date_format: 'DD/MM/YYYY' });
+      if (data?.settings) {
+        setSettings(data.settings || { currency: 'INR', date_format: 'DD/MM/YYYY' });
+        if (data.settings.currency) loadedCurrency = data.settings.currency;
+      }
       if (data?.categories) setCategories(data.categories || DEFAULT_CATEGORIES);
     }).catch(console.error);
 
@@ -8756,7 +9181,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
           api('/liabilities'),
           api('/investments')
         ]);
-        const base = settings?.currency || 'INR';
+        const base = loadedCurrency || 'INR';
         const currencies = new Set();
         (assets || []).forEach(a => { if (a.currency && a.currency !== base) currencies.add(a.currency); });
         (liabilities || []).forEach(l => { if (l.currency && l.currency !== base) currencies.add(l.currency); });
@@ -8780,7 +9205,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
     }, 2500);
 
     return () => clearTimeout(timer);
-  }, [user]);
+  }, [user?.id]);
 
   function logout() {
     localStorage.removeItem('token');
@@ -8789,7 +9214,12 @@ const [privacyMode, setPrivacyMode] = useState(() => {
     setView('dashboard');
   }
 
-  if (!user) return <Auth onLogin={(u) => { setUser(u); localStorage.setItem('user', JSON.stringify(u)); }} />;
+  if (!user) return (
+    <>
+      <Auth onLogin={(u) => { setUser(u); localStorage.setItem('user', JSON.stringify(u)); }} />
+      <ToastContainer />
+    </>
+  );
 
   const currencySymbol = CURRENCIES[settings.currency] || '\u20B9';
 
@@ -9101,10 +9531,64 @@ const [privacyMode, setPrivacyMode] = useState(() => {
 
       {/* Main Content Area with Touch Gesture Support */}
       <main onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd}>
+        {(!isOnline || offlineQueueCount > 0) && (
+          <div style={{
+            padding: '10px 14px',
+            marginBottom: '14px',
+            borderRadius: '10px',
+            background: !isOnline ? 'rgba(245, 158, 11, 0.14)' : 'rgba(56, 189, 248, 0.14)',
+            border: `1px solid ${!isOnline ? '#f59e0b' : '#38bdf8'}`,
+            color: !isOnline ? '#fbbf24' : '#7dd3fc',
+            fontSize: '13px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '8px'
+          }}>
+            <span>
+              {!isOnline
+                ? `📡 Offline Mode — Transactions you enter are saved locally (${offlineQueueCount} pending sync) and will auto-sync when internet returns.`
+                : `⏳ ${offlineQueueCount} offline transaction${offlineQueueCount > 1 ? 's' : ''} ready to sync...`}
+            </span>
+            {isOnline && offlineQueueCount > 0 && (
+              <button type="button" className="secondary" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => flushOfflineQueue()}>
+                Sync Now
+              </button>
+            )}
+          </div>
+        )}
+        {downloadedUpdate && (
+          <div style={{
+            padding: '10px 14px',
+            marginBottom: '14px',
+            borderRadius: '10px',
+            background: 'rgba(16, 185, 129, 0.15)',
+            border: '1px solid #10b981',
+            color: '#34d399',
+            fontSize: '13px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '8px'
+          }}>
+            <span>🚀 Update v{downloadedUpdate.version} is downloaded and ready to install.</span>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button type="button" style={{ padding: '4px 12px', fontSize: '12px' }} onClick={() => window.electronAPI?.restartAndInstall?.()}>
+                Restart & Update
+              </button>
+              <button type="button" className="secondary" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => setDownloadedUpdate(null)}>
+                Later
+              </button>
+            </div>
+          </div>
+        )}
         {pages[view]}
         {showCsvImport && <CsvImporter onCancel={() => setShowCsvImport(false)} onComplete={() => { setShowCsvImport(false); window.location.reload(); }} />}
         {statementAsset && <AccountStatementModal asset={statementAsset} settings={s} onClose={() => setStatementAsset(null)} />}
       </main>
+      <ToastContainer />
 
       {/* Mobile Bottom Navigation Bar (Slide horizontally to reach all 13 options) */}
       <div className="mobile-bottom-nav-wrapper">
@@ -9127,4 +9611,8 @@ const [privacyMode, setPrivacyMode] = useState(() => {
 }
 
 const root = createRoot(document.getElementById('root'));
-root.render(<App />);
+root.render(
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>
+);

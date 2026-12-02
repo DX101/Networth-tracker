@@ -77,6 +77,10 @@ router.post('/process', (req, res) => {
 
     const injectTx = db.getDb().transaction((subs) => {
       for (const sub of subs) {
+        // Guard against malformed due dates that could cause runaway recursion
+        if (!sub.next_due_date || !/^\d{4}-\d{2}-\d{2}/.test(String(sub.next_due_date))) {
+          continue;
+        }
         // Inject into cashflow (Expense)
         db.getDb().prepare(`
           INSERT INTO cashflow (type, amount, category, date, description, is_recurring, frequency, user_id) 
@@ -93,10 +97,11 @@ router.post('/process', (req, res) => {
             next_dates(d) AS (
               SELECT date(?, ?)
               UNION ALL
-              SELECT date(d, ?) FROM next_dates WHERE date(d) <= date('now')
+              SELECT date(d, ?) FROM next_dates WHERE d IS NOT NULL AND date(d) <= date('now')
+              LIMIT 120
             )
-          UPDATE subscriptions SET next_due_date = (SELECT MAX(d) FROM next_dates) WHERE id = ? AND user_id = ?
-        `).run(sub.next_due_date, nextDueModifier, nextDueModifier, sub.id, userId);
+          UPDATE subscriptions SET next_due_date = COALESCE((SELECT MAX(d) FROM next_dates), date('now', ?)) WHERE id = ? AND user_id = ?
+        `).run(sub.next_due_date, nextDueModifier, nextDueModifier, nextDueModifier, sub.id, userId);
         
         injectedCount++;
       }

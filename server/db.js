@@ -59,10 +59,40 @@ function getDb() {
   return _db;
 }
 
-function saveDb() {
-  if (!_rawDb || inTransaction) return;
+const PENDING_SYNC_PATH = DB_PATH + '.pending_sync';
+
+function markPendingSync() {
+  try {
+    fs.writeFileSync(PENDING_SYNC_PATH, String(Date.now()));
+  } catch (_) {}
+}
+
+function clearPendingSync() {
+  try {
+    if (fs.existsSync(PENDING_SYNC_PATH)) fs.unlinkSync(PENDING_SYNC_PATH);
+  } catch (_) {}
+}
+
+function hasPendingSync() {
+  try {
+    return fs.existsSync(PENDING_SYNC_PATH);
+  } catch (_) {
+    return false;
+  }
+}
+
+/** Flush in-memory sql.js database to disk synchronously without triggering sync recursion. */
+function flushDbToDisk() {
+  if (!_rawDb) return false;
   const data = _rawDb.export();
   fs.writeFileSync(DB_PATH, Buffer.from(data));
+  return true;
+}
+
+function saveDb() {
+  if (!_rawDb || inTransaction) return;
+  flushDbToDisk();
+  markPendingSync();
   scheduleGoogleDriveSync(DB_PATH);
 }
 
@@ -738,4 +768,21 @@ function seedDefaultCategories(db) {
     '10 asset, 5 liability, 7 income, 12 expense, 8 investment, 9 transfer');
 }
 
-module.exports = { initDb, reloadDb, getDb, ensureBudgetColumns, ensureSnapshotColumns, ensureInvestmentColumns, ensureSettingsColumns, ensureCashflowColumns, ensureCategoriesColumns, ensureInsuranceTable, ensureUserColumns, DB_PATH };
+module.exports = {
+  initDb,
+  reloadDb,
+  getDb,
+  flushDbToDisk,
+  markPendingSync,
+  clearPendingSync,
+  hasPendingSync,
+  ensureBudgetColumns,
+  ensureSnapshotColumns,
+  ensureInvestmentColumns,
+  ensureSettingsColumns,
+  ensureCashflowColumns,
+  ensureCategoriesColumns,
+  ensureInsuranceTable,
+  ensureUserColumns,
+  DB_PATH
+};

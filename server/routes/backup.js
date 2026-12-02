@@ -4,7 +4,12 @@ const fs = require('fs');
 const { google } = require('googleapis');
 const { Dropbox } = require('dropbox');
 const jwt = require('jsonwebtoken');
-const { getDb, reloadDb, DB_PATH } = require('../db');
+const { getDb, reloadDb, flushDbToDisk, clearPendingSync, hasPendingSync, DB_PATH } = require('../db');
+const {
+  findLatestBackupFile,
+  uploadToGoogleDrive,
+  getCloudSyncStatus
+} = require('../gdrive-sync');
 const { JWT_SECRET } = require('../middleware/auth');
 
 function resolveUserId(req) {
@@ -29,6 +34,13 @@ function getGoogleOAuthClient(reqOrUserId) {
   }
   if (!settings || !settings.gdrive_client_id) {
     settings = db.prepare("SELECT gdrive_client_id, gdrive_client_secret, gdrive_refresh_token FROM settings WHERE gdrive_client_id IS NOT NULL AND gdrive_client_id != '' ORDER BY id DESC LIMIT 1").get();
+  }
+  if ((!settings || !settings.gdrive_client_id || !settings.gdrive_client_secret) && process.env.GDRIVE_CLIENT_ID && process.env.GDRIVE_CLIENT_SECRET) {
+    settings = {
+      gdrive_client_id: process.env.GDRIVE_CLIENT_ID,
+      gdrive_client_secret: process.env.GDRIVE_CLIENT_SECRET,
+      gdrive_refresh_token: settings?.gdrive_refresh_token || process.env.GDRIVE_REFRESH_TOKEN || null
+    };
   }
   
   if (!settings || !settings.gdrive_client_id || !settings.gdrive_client_secret) {
@@ -96,49 +108,75 @@ router.get('/callback/google', async (req, res) => {
   }
 });
 
-// Upload
+// Cloud sync & auto-backup status
+router.get('/status', (req, res) => {
+  try {
+    const status = getCloudSyncStatus(DB_PATH);
+    res.json({ success: true, ...status });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Flush pending offline writes to Google Drive
+router.post('/sync-pending', async (req, res) => {
+  try {
+    flushDbToDisk();
+    const result = await uploadToGoogleDrive(DB_PATH, { createSnapshot: false });
+    if (!result.success) {
+      return res.status(500).json({ error: result.error || 'Sync failed' });
+    }
+    res.json({ ...result, status: getCloudSyncStatus(DB_PATH) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Upload (manual backup + retention cleanup)
 router.post('/upload/google', async (req, res) => {
   try {
+    flushDbToDisk();
     const oauth2Client = getGoogleOAuthClient(req);
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
-    
-    const fileMetadata = {
-      name: `networth-backup-${new Date().toISOString().slice(0, 10)}.db`
-    };
-    const media = {
-      mimeType: 'application/octet-stream',
-      body: fs.createReadStream(DB_PATH)
-    };
-    
-    const file = await drive.files.create({
-      resource: fileMetadata,
-      media: media,
-      fields: 'id'
-    });
+    const force = Boolean(req.body && req.body.force);
 
-    // Also update or create networth-live.db so sync stays fresh
-    try {
+    // Protect newer cloud transactions from being erased by a stale un-synced local DB
+    if (!force && !hasPendingSync()) {
       const liveList = await drive.files.list({
         q: "name = 'networth-live.db' and trashed = false",
+        orderBy: 'modifiedTime desc',
         pageSize: 1,
-        fields: 'files(id, name)'
+        fields: 'files(id, name, modifiedTime, size)'
       });
-      const liveExisting = liveList?.data?.files?.[0];
-      if (liveExisting) {
-        await drive.files.update({
-          fileId: liveExisting.id,
-          media: { mimeType: 'application/octet-stream', body: fs.createReadStream(DB_PATH) }
-        });
-      } else {
-        await drive.files.create({
-          resource: { name: 'networth-live.db' },
-          media: { mimeType: 'application/octet-stream', body: fs.createReadStream(DB_PATH) },
-          fields: 'id'
-        });
+      const existingLive = liveList?.data?.files?.[0];
+      if (existingLive && existingLive.modifiedTime && fs.existsSync(DB_PATH)) {
+        const cloudModMs = new Date(existingLive.modifiedTime).getTime();
+        const localModMs = fs.statSync(DB_PATH).mtimeMs;
+        if (cloudModMs - localModMs > 30000) {
+          return res.status(409).json({
+            cloudNewer: true,
+            error: `Google Drive has a newer backup (${new Date(cloudModMs).toLocaleString()}). Click "Restore Latest" first so newer transactions are not erased, or choose Force Backup to overwrite.`
+          });
+        }
       }
-    } catch (_) {}
-    
-    res.json({ success: true, fileId: file.data.id });
+    }
+
+    const result = await uploadToGoogleDrive(DB_PATH, { createSnapshot: true, force });
+    if (!result.success) {
+      const msg = result.error || 'Backup failed';
+      if (msg.includes('invalid_grant')) {
+        return res.status(401).json({ error: 'Google Drive authorization expired. Please click "Reconnect" under Cloud Integrations to authorize again.' });
+      }
+      return res.status(500).json({ error: msg });
+    }
+
+    res.json({
+      success: true,
+      fileId: result.fileId,
+      pruned: result.pruned || 0,
+      totalBackupsInDrive: result.totalBackupsInDrive,
+      status: getCloudSyncStatus(DB_PATH)
+    });
   } catch (err) {
     console.error('Google Drive backup error:', err.message);
     const msg = err.message || '';
@@ -155,25 +193,19 @@ router.post('/restore/google', async (req, res) => {
     const oauth2Client = getGoogleOAuthClient(req);
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
 
-    const listRes = await drive.files.list({
-      q: "(name = 'networth-live.db' or name contains 'networth-backup-') and trashed = false",
-      orderBy: 'createdTime desc',
-      pageSize: 10,
-      fields: 'files(id, name, createdTime, size)'
-    });
-
-    const files = listRes.data.files;
-    if (!files || files.length === 0) {
-      return res.status(404).json({ error: 'No backups found in Google Drive.' });
+    let targetFile = null;
+    if (req.body && req.body.fileId) {
+      const fileMeta = await drive.files.get({
+        fileId: req.body.fileId,
+        fields: 'id, name, createdTime, modifiedTime, size'
+      });
+      targetFile = fileMeta?.data || null;
+    } else {
+      targetFile = await findLatestBackupFile(drive);
     }
 
-    // Prefer networth-live.db if present, or specified fileId, or latest backup file
-    const targetFile = req.body && req.body.fileId
-      ? files.find(f => f.id === req.body.fileId)
-      : (files.find(f => f.name === 'networth-live.db') || files[0]);
-
     if (!targetFile) {
-      return res.status(404).json({ error: 'Specified backup file not found.' });
+      return res.status(404).json({ error: 'No backups found in Google Drive.' });
     }
 
     const destPath = DB_PATH + '.restore_temp';
@@ -190,6 +222,12 @@ router.post('/restore/google', async (req, res) => {
         .on('error', reject);
     });
 
+    const restoredBuf = fs.readFileSync(destPath);
+    if (restoredBuf.length < 100 || restoredBuf.slice(0, 15).toString('utf8') !== 'SQLite format 3') {
+      try { fs.unlinkSync(destPath); } catch (_) {}
+      return res.status(400).json({ error: 'Downloaded backup file is invalid or corrupted.' });
+    }
+
     if (fs.existsSync(DB_PATH)) {
       fs.copyFileSync(DB_PATH, DB_PATH + '.pre_restore_bak');
     }
@@ -199,8 +237,9 @@ router.post('/restore/google', async (req, res) => {
 
     // CRITICAL: Reload in-memory sql.js database so new data is live immediately
     await reloadDb();
+    clearPendingSync();
 
-    res.json({ success: true, restoredFile: targetFile.name, createdTime: targetFile.createdTime });
+    res.json({ success: true, restoredFile: targetFile.name, createdTime: targetFile.modifiedTime || targetFile.createdTime });
   } catch (err) {
     console.error('Google Drive restore error:', err.message);
     const msg = err.message || '';
@@ -302,6 +341,7 @@ router.post('/upload/dropbox', async (req, res) => {
       refreshToken: settings.dropbox_refresh_token 
     });
     
+    flushDbToDisk();
     const fileContent = fs.readFileSync(DB_PATH);
     const timestamp = new Date().toISOString().slice(0, 10);
     
