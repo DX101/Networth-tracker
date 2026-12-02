@@ -1001,9 +1001,38 @@ main {
   color: #64748b;
 }
 
+.recent-activity-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.recent-scroll-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cashflow-list-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scroll-behavior: smooth;
+}
+
 .cashflow-list {
   display: grid;
   gap: 10px;
+  min-width: 100%;
+}
+
+@media (max-width: 768px) {
+  .cashflow-list {
+    min-width: 510px;
+  }
 }
 
 .cashflow-item {

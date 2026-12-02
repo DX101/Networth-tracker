@@ -705,99 +705,108 @@ function BreakdownPanel({ type, data, totals, settings }) {
 }
 
 function RecentCashFlow({ rows, settings, compact = false, onEdit, onDelete }) {
-  const isPrivacy = isPrivacyActive(settings);
+  const listScrollRef = useRef(null);
+
+  const scrollList = (dir) => {
+    if (listScrollRef.current) {
+      listScrollRef.current.scrollBy({ left: dir * 260, behavior: 'smooth' });
+    }
+  };
+
   return (
-    <div className={compact ? 'recent-cashflow compact' : 'recent-cashflow'}>
-      <div className="section-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+    <div className={compact ? 'recent-cashflow compact' : 'recent-cashflow'} data-no-page-swipe="true">
+      <div className="section-title recent-activity-head">
+        <div>
           <h3>Recent Activity</h3>
-          <button
-            type="button"
-            className={`privacy-eye-pill ${isPrivacy ? 'active' : ''}`}
-            onClick={settings?.togglePrivacy}
-            style={{
-              background: isPrivacy ? 'rgba(239, 68, 68, 0.15)' : 'rgba(255, 255, 255, 0.06)',
-              border: isPrivacy ? '1px solid rgba(239, 68, 68, 0.35)' : '1px solid rgba(255, 255, 255, 0.1)',
-              color: isPrivacy ? '#f87171' : '#94a3b8',
-              borderRadius: '6px',
-              padding: '2px 8px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '4px',
-              cursor: 'pointer',
-              fontSize: '11px',
-              fontWeight: 500
-            }}
-            title={isPrivacy ? "Click to show transaction amounts" : "Click to hide transaction amounts for privacy"}
-          >
-            {isPrivacy ? <EyeOffIcon size={13} /> : <EyeIcon size={13} />}
-            <span>{isPrivacy ? 'Hidden' : 'Hide'}</span>
-          </button>
+          {!compact && <span className="muted" style={{ fontSize: '12px', display: 'block', marginTop: '2px' }}>Latest income, expenses & transfers</span>}
         </div>
-        {!compact && <span className="muted" style={{ fontSize: '12px' }}>Latest income, expenses & transfers</span>}
-      </div>
-      <div className="cashflow-list">
-        {rows.length === 0 ? (
-          <p className="muted" style={{ padding: '16px 0', textAlign: 'center' }}>No cash flow entries yet.</p>
-        ) : (
-          rows.map((row) => (
-            <div className="cashflow-item" key={row.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '10px 12px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: 0 }}>
-                <div className={`cash-icon ${row.type}`} style={{
-                  background: row.type === 'income' ? 'rgba(16,185,129,0.15)' : row.type === 'transfer' ? 'rgba(56,189,248,0.15)' : 'rgba(239,68,68,0.15)',
-                  color: row.type === 'income' ? '#10b981' : row.type === 'transfer' ? '#38bdf8' : '#ef4444',
-                  fontWeight: 'bold', fontSize: '13px'
-                }}>
-                  {row.type === 'income' ? '+' : row.type === 'transfer' ? '⇄' : '-'}
-                </div>
-                <div style={{ minWidth: 0, overflow: 'hidden' }}>
-                  <strong style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {row.description || row.category}
-                  </strong>
-                  <small style={{ color: '#94a3b8', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                    {row.type === 'transfer' ? (
-                      <span style={{ color: '#38bdf8' }}>
-                        {row.account_name || 'Account'} ➔ {row.to_account_name || 'Account'}
-                      </span>
-                    ) : row.account_name ? (
-                      <span>{row.type === 'expense' ? 'From: ' : 'To: '}<strong>{row.account_name}</strong></span>
-                    ) : null}
-                    <span>• {row.category}</span>
-                    <span>• {formatDate(row.date, settings)}</span>
-                  </small>
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{
-                  fontWeight: 'bold', fontSize: '13px', whiteSpace: 'nowrap',
-                  color: row.type === 'income' ? '#10b981' : row.type === 'transfer' ? '#38bdf8' : '#ef4444'
-                }}>
-                  {row.type === 'income' ? '+' : row.type === 'transfer' ? '⇄ ' : '-'}{money(row.amount, settings)}
-                </span>
-                {onEdit && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    style={{ padding: '3px 8px', fontSize: '11px', whiteSpace: 'nowrap' }}
-                    onClick={(e) => { e.stopPropagation(); onEdit(row); }}
-                  >
-                    Edit
-                  </button>
-                )}
-                {onDelete && (
-                  <button
-                    type="button"
-                    className="danger"
-                    style={{ padding: '3px 8px', fontSize: '11px', whiteSpace: 'nowrap' }}
-                    onClick={(e) => { e.stopPropagation(); onDelete(row.id); }}
-                  >
-                    Delete
-                  </button>
-                )}
-              </div>
-            </div>
-          ))
+        {rows.length > 0 && (
+          <div className="recent-scroll-nav" aria-label="Scroll recent activity horizontally">
+            <button
+              type="button"
+              className="table-nav-arrow-btn"
+              onClick={() => scrollList(-1)}
+              title="Scroll Left"
+              aria-label="Scroll Left"
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              className="table-nav-arrow-btn"
+              onClick={() => scrollList(1)}
+              title="Scroll Right"
+              aria-label="Scroll Right"
+            >
+              ›
+            </button>
+          </div>
         )}
+      </div>
+      <div ref={listScrollRef} className="cashflow-list-scroll" data-no-page-swipe="true">
+        <div className="cashflow-list">
+          {rows.length === 0 ? (
+            <p className="muted" style={{ padding: '16px 0', textAlign: 'center' }}>No cash flow entries yet.</p>
+          ) : (
+            rows.map((row) => (
+              <div className="cashflow-item" key={row.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '10px 12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: 1, minWidth: 0 }}>
+                  <div className={`cash-icon ${row.type}`} style={{
+                    background: row.type === 'income' ? 'rgba(16,185,129,0.15)' : row.type === 'transfer' ? 'rgba(56,189,248,0.15)' : 'rgba(239,68,68,0.15)',
+                    color: row.type === 'income' ? '#10b981' : row.type === 'transfer' ? '#38bdf8' : '#ef4444',
+                    fontWeight: 'bold', fontSize: '13px', flexShrink: 0
+                  }}>
+                    {row.type === 'income' ? '+' : row.type === 'transfer' ? '⇄' : '-'}
+                  </div>
+                  <div style={{ minWidth: 0, maxWidth: '240px' }}>
+                    <strong style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {row.description || row.category}
+                    </strong>
+                    <small style={{ color: '#94a3b8', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}>
+                      {row.type === 'transfer' ? (
+                        <span style={{ color: '#38bdf8' }}>
+                          {row.account_name || 'Account'} ➔ {row.to_account_name || 'Account'}
+                        </span>
+                      ) : row.account_name ? (
+                        <span>{row.type === 'expense' ? 'From: ' : 'To: '}<strong>{row.account_name}</strong></span>
+                      ) : null}
+                      <span>• {row.category}</span>
+                      <span>• {formatDate(row.date, settings)}</span>
+                    </small>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                  <span style={{
+                    fontWeight: 'bold', fontSize: '13px', whiteSpace: 'nowrap',
+                    color: row.type === 'income' ? '#10b981' : row.type === 'transfer' ? '#38bdf8' : '#ef4444'
+                  }}>
+                    {row.type === 'income' ? '+' : row.type === 'transfer' ? '⇄ ' : '-'}{money(row.amount, settings)}
+                  </span>
+                  {onEdit && (
+                    <button
+                      type="button"
+                      className="secondary"
+                      style={{ padding: '3px 8px', fontSize: '11px', whiteSpace: 'nowrap' }}
+                      onClick={(e) => { e.stopPropagation(); onEdit(row); }}
+                    >
+                      Edit
+                    </button>
+                  )}
+                  {onDelete && (
+                    <button
+                      type="button"
+                      className="danger"
+                      style={{ padding: '3px 8px', fontSize: '11px', whiteSpace: 'nowrap' }}
+                      onClick={(e) => { e.stopPropagation(); onDelete(row.id); }}
+                    >
+                      Delete
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );
@@ -9118,12 +9127,41 @@ function App() {
     'insurance', 'history'
   ];
 
+  const touchSwipeIgnored = useRef(false);
+
+  const isInsideHorizontalScrollable = (target) => {
+    let el = target;
+    while (el && el !== document.body) {
+      if (el.dataset?.noPageSwipe === 'true') return true;
+      if (el.classList && (
+        el.classList.contains('recent-cashflow') ||
+        el.classList.contains('cashflow-list-scroll') ||
+        el.classList.contains('table-wrap') ||
+        el.classList.contains('cashflow-table-wrap') ||
+        el.classList.contains('settings-tabs') ||
+        el.classList.contains('cat-type-pills') ||
+        el.classList.contains('cashflow-type-pills') ||
+        el.classList.contains('mobile-bottom-nav')
+      )) {
+        return true;
+      }
+      if (el.scrollWidth > el.clientWidth + 4) {
+        const overflowX = window.getComputedStyle(el).overflowX;
+        if (overflowX === 'auto' || overflowX === 'scroll') return true;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  };
+
   const handleTouchStart = (e) => {
+    touchSwipeIgnored.current = isInsideHorizontalScrollable(e.target);
     touchStartX.current = e.touches[0].clientX;
     touchStartY.current = e.touches[0].clientY;
   };
 
   const handleTouchEnd = (e) => {
+    if (touchSwipeIgnored.current) return;
     const deltaX = e.changedTouches[0].clientX - touchStartX.current;
     const deltaY = e.changedTouches[0].clientY - touchStartY.current;
     if (Math.abs(deltaX) > 65 && Math.abs(deltaX) > Math.abs(deltaY) * 1.5) {
