@@ -1,7 +1,7 @@
 const initSqlJs = require('sql.js');
 const fs = require('fs');
 const path = require('path');
-const { restoreFromGoogleDrive, scheduleGoogleDriveSync } = require('./gdrive-sync');
+const { restoreFromGoogleDrive, pullNewerFromGoogleDriveIfAvailable, scheduleGoogleDriveSync } = require('./gdrive-sync');
 
 const DB_DIR = (() => {
   if (process.env.DB_DIR) return process.env.DB_DIR;
@@ -36,6 +36,17 @@ async function initDb() {
   }
   _db = wrapDb();
   initSchema(_db);
+
+  // Also pull newer cloud live DB on boot when local has no pending offline writes
+  if (!dbMissingOrEmpty && !hasPendingSync()) {
+    try {
+      const pulled = await pullNewerFromGoogleDriveIfAvailable(DB_PATH);
+      if (pulled) {
+        await reloadDb();
+      }
+    } catch (_) {}
+  }
+
   return _db;
 }
 

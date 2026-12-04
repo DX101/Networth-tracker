@@ -182,6 +182,14 @@ async function findLatestBackupFile(drive) {
   return datedTime - liveTime > 5000 ? latestDated : liveFile;
 }
 
+async function downloadDriveFileBuffer(drive, fileId) {
+  const driveRes = await drive.files.get(
+    { fileId, alt: 'media' },
+    { responseType: 'arraybuffer' }
+  );
+  return Buffer.from(driveRes.data);
+}
+
 /**
  * Downloads the latest backup database from Google Drive into targetDbPath.
  * Returns true if restored successfully, false otherwise.
@@ -203,36 +211,88 @@ async function restoreFromGoogleDrive(targetDbPath) {
 
     console.log(`[GDrive Sync] Found backup: "${targetFile.name}" (ID: ${targetFile.id}, Modified: ${targetFile.modifiedTime}). Downloading...`);
 
-    const tempPath = targetDbPath + '.downloading';
-    const dest = fs.createWriteStream(tempPath);
-    const driveRes = await drive.files.get(
-      { fileId: targetFile.id, alt: 'media' },
-      { responseType: 'stream' }
-    );
-
-    await new Promise((resolve, reject) => {
-      driveRes.data
-        .pipe(dest)
-        .on('finish', resolve)
-        .on('error', reject);
-    });
-
-    if (fs.existsSync(tempPath) && fs.statSync(tempPath).size > 0) {
-      const buf = fs.readFileSync(tempPath);
-      if (!isValidSqliteBuffer(buf)) {
-        try { fs.unlinkSync(tempPath); } catch (_) {}
-        console.error('[GDrive Sync] Downloaded file is not a valid SQLite database. Aborting restore.');
-        return false;
-      }
-      fs.copyFileSync(tempPath, targetDbPath);
-      try { fs.unlinkSync(tempPath); } catch (_) {}
-      console.log(`[GDrive Sync] ✓ Database successfully restored from Google Drive (${fs.statSync(targetDbPath).size} bytes)!`);
-      return true;
+    const buf = await downloadDriveFileBuffer(drive, targetFile.id);
+    if (!isValidSqliteBuffer(buf)) {
+      console.error('[GDrive Sync] Downloaded file is not a valid SQLite database. Aborting restore.');
+      return false;
     }
 
-    return false;
+    if (fs.existsSync(targetDbPath) && fs.statSync(targetDbPath).size > 0) {
+      try { fs.copyFileSync(targetDbPath, targetDbPath + '.bak_pre_sync'); } catch (_) {}
+    }
+
+    const tempPath = targetDbPath + '.downloading';
+    fs.writeFileSync(tempPath, buf);
+    fs.copyFileSync(tempPath, targetDbPath);
+    try { fs.unlinkSync(tempPath); } catch (_) {}
+    saveSyncState(targetDbPath, { lastSyncAt: targetFile.modifiedTime || new Date().toISOString(), lastError: null });
+    console.log(`[GDrive Sync] ✓ Database successfully restored from Google Drive (${fs.statSync(targetDbPath).size} bytes)!`);
+    return true;
   } catch (err) {
     console.error('[GDrive Sync] Boot restore failed:', err.message);
+    return false;
+  }
+}
+
+/**
+ * Checks on startup whether Google Drive has a strictly newer networth-live.db than local disk,
+ * and pulls it down safely (without ever discarding offline pending local writes).
+ */
+async function pullNewerFromGoogleDriveIfAvailable(targetDbPath, timeoutMs = 4500) {
+  try {
+    if (!fs.existsSync(targetDbPath)) return false;
+    const { hasPendingSync } = require('./db');
+    if (hasPendingSync()) return false;
+
+    const drive = getDriveClient();
+    if (!drive) return false;
+
+    const listPromise = drive.files.list({
+      q: "name = 'networth-live.db' and trashed = false",
+      orderBy: 'modifiedTime desc',
+      pageSize: 1,
+      fields: 'files(id, name, modifiedTime, size)'
+    });
+    const listRes = await Promise.race([
+      listPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs))
+    ]);
+    const liveFile = listRes?.data?.files?.[0];
+    if (!liveFile?.modifiedTime) return false;
+
+    const state = loadSyncState(targetDbPath);
+    const localRefMs = Math.max(
+      state.lastSyncAt ? new Date(state.lastSyncAt).getTime() : 0,
+      fs.statSync(targetDbPath).mtimeMs
+    );
+    const cloudModMs = new Date(liveFile.modifiedTime).getTime();
+    if (cloudModMs - localRefMs <= 10000) return false;
+
+    const localBuf = fs.readFileSync(targetDbPath);
+    const localMetrics = await getSqliteMetricsFromBuffer(localBuf);
+    const cloudBuf = await Promise.race([
+      downloadDriveFileBuffer(drive, liveFile.id),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutMs))
+    ]);
+    const cloudMetrics = await getSqliteMetricsFromBuffer(cloudBuf);
+    if (!cloudMetrics) return false;
+
+    const cloudHasMoreOrEqual = !localMetrics ||
+      cloudMetrics.cashflowCount > localMetrics.cashflowCount ||
+      cloudMetrics.maxCashflowId > localMetrics.maxCashflowId ||
+      (cloudMetrics.cashflowCount === localMetrics.cashflowCount && cloudMetrics.assetsCount >= localMetrics.assetsCount);
+
+    if (!cloudHasMoreOrEqual) return false;
+
+    try { fs.copyFileSync(targetDbPath, targetDbPath + '.bak_pre_sync'); } catch (_) {}
+    fs.writeFileSync(targetDbPath, cloudBuf);
+    saveSyncState(targetDbPath, { lastSyncAt: liveFile.modifiedTime, lastError: null });
+    console.log(`[GDrive Sync] ✓ Pulled newer cloud DB on boot (${cloudMetrics.cashflowCount} txns, maxId=${cloudMetrics.maxCashflowId}).`);
+    return true;
+  } catch (err) {
+    if (err?.message !== 'timeout') {
+      console.warn('[GDrive Sync] Boot cloud check skipped:', err.message);
+    }
     return false;
   }
 }
@@ -288,6 +348,22 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
           console.warn('[GDrive Sync] Skipping upload: local DB has 0 records.');
           isSyncing = false;
           return { success: false, skippedEmpty: true, error: 'Refused to overwrite cloud backup with an empty local database.' };
+        }
+        const cloudModMs = existingLive.modifiedTime ? new Date(existingLive.modifiedTime).getTime() : 0;
+        const state = loadSyncState(targetDbPath);
+        const lastSyncMs = state.lastSyncAt ? new Date(state.lastSyncAt).getTime() : 0;
+        if (cloudModMs && (!lastSyncMs || cloudModMs - lastSyncMs > 15000)) {
+          const cloudBuf = await downloadDriveFileBuffer(drive, existingLive.id);
+          const cloudMetrics = await getSqliteMetricsFromBuffer(cloudBuf);
+          if (cloudMetrics && localMetrics && (cloudMetrics.cashflowCount > localMetrics.cashflowCount || cloudMetrics.maxCashflowId > localMetrics.maxCashflowId)) {
+            console.warn(`[GDrive Sync] Skipping upload: cloud networth-live.db has newer transactions (cloud=${cloudMetrics.cashflowCount}/${cloudMetrics.maxCashflowId} vs local=${localMetrics.cashflowCount}/${localMetrics.maxCashflowId}).`);
+            isSyncing = false;
+            return {
+              success: false,
+              cloudNewer: true,
+              error: 'Google Drive has newer transactions from another device. Restore latest first before overwriting.'
+            };
+          }
         }
       } catch (_) {}
     }
@@ -437,6 +513,7 @@ module.exports = {
   findLatestBackupFile,
   pruneOldGoogleDriveBackups,
   restoreFromGoogleDrive,
+  pullNewerFromGoogleDriveIfAvailable,
   uploadToGoogleDrive,
   scheduleGoogleDriveSync,
   startCloudSyncScheduler,
