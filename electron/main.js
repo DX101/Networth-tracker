@@ -27,10 +27,12 @@ if (!gotTheLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
+    } else if (app.isReady()) {
+      createWindow().catch(() => {});
     }
   });
 }
@@ -102,8 +104,23 @@ async function createWindow() {
   });
 
   mainWindow.setMenuBarVisibility(false);
-  const url = app.isPackaged ? `http://127.0.0.1:${SERVER_PORT}` : 'http://127.0.0.1:5173';
-  await mainWindow.loadURL(url);
+
+  const revealWindow = () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  };
+
+  // Register listeners BEFORE loadURL so ready-to-show can never be missed on fast loads
+  mainWindow.once('ready-to-show', revealWindow);
+  mainWindow.webContents.once('did-finish-load', revealWindow);
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDesc) => {
+    console.error('did-fail-load:', errorCode, errorDesc);
+    revealWindow();
+  });
+
+  const showFallbackTimer = setTimeout(revealWindow, 1500);
 
   mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
     shell.openExternal(targetUrl);
@@ -113,6 +130,7 @@ async function createWindow() {
   // Recover gracefully if renderer ever stalls or crashes on Windows
   mainWindow.webContents.on('render-process-gone', (event, details) => {
     console.error('Renderer process gone:', details?.reason);
+    const url = app.isPackaged ? `http://127.0.0.1:${SERVER_PORT}` : 'http://127.0.0.1:5173';
     if (details?.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.loadURL(url).catch(() => {});
     }
@@ -122,13 +140,14 @@ async function createWindow() {
     console.warn('MainWindow became unresponsive');
   });
 
-  mainWindow.once('ready-to-show', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+  mainWindow.on('closed', () => {
+    clearTimeout(showFallbackTimer);
+    mainWindow = null;
   });
-  mainWindow.on('closed', () => { mainWindow = null; });
+
+  const url = app.isPackaged ? `http://127.0.0.1:${SERVER_PORT}` : 'http://127.0.0.1:5173';
+  await mainWindow.loadURL(url);
+  revealWindow();
 }
 
 function shutdownServer() {
