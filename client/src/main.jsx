@@ -7523,8 +7523,10 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
   const [items, setItems] = useState([]);
   const [assets, setAssets] = useState([]);
   const [typeFilter, setTypeFilter] = useState('all');
+  const [monthFilter, setMonthFilter] = useState('all');
   const [accountFilter, setAccountFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
+  const [showMonthlyBreakdown, setShowMonthlyBreakdown] = useState(false);
   const [editingTx, setEditingTx] = useState(null);
   const [notification, setNotification] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
@@ -7555,13 +7557,57 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
     return () => window.removeEventListener('offline:synced', onSynced);
   }, []);
 
+  const formatMonthLabel = (ym) => {
+    if (!ym || ym.length < 7) return ym || 'Unknown';
+    const [y, m] = ym.split('-').map(Number);
+    if (!y || !m) return ym;
+    return new Date(y, m - 1, 1).toLocaleString('default', { month: 'short', year: 'numeric' });
+  };
+
+  const currentMonthKey = new Date().toISOString().slice(0, 7);
+
   const availableCategories = useMemo(() => {
     const cats = new Set();
     items.forEach(tx => { if (tx.category) cats.add(tx.category); });
     return Array.from(cats).sort();
   }, [items]);
 
+  const monthlySummaryRows = useMemo(() => {
+    const byMonth = {};
+    for (const tx of items) {
+      if (accountFilter !== 'all') {
+        const accId = Number(accountFilter);
+        if (Number(tx.account_id) !== accId && Number(tx.to_account_id) !== accId) continue;
+      }
+      const ym = typeof tx.date === 'string' && tx.date.length >= 7 ? tx.date.slice(0, 7) : 'Unknown';
+      if (!byMonth[ym]) {
+        byMonth[ym] = { key: ym, label: formatMonthLabel(ym), income: 0, expense: 0, transfer: 0, count: 0 };
+      }
+      const amt = Number(tx.amount || 0);
+      if (tx.type === 'income') byMonth[ym].income += amt;
+      else if (tx.type === 'expense') byMonth[ym].expense += amt;
+      else if (tx.type === 'transfer') byMonth[ym].transfer += amt;
+      byMonth[ym].count += 1;
+    }
+    return Object.values(byMonth)
+      .sort((a, b) => b.key.localeCompare(a.key))
+      .map(m => ({
+        ...m,
+        net: m.income - m.expense,
+        savingsRate: m.income > 0 ? ((m.income - m.expense) / m.income) * 100 : 0
+      }));
+  }, [items, accountFilter]);
+
+  const availableMonths = useMemo(() => {
+    const set = new Set();
+    items.forEach(tx => {
+      if (typeof tx.date === 'string' && tx.date.length >= 7) set.add(tx.date.slice(0, 7));
+    });
+    return Array.from(set).sort((a, b) => b.localeCompare(a)).map(k => ({ key: k, label: formatMonthLabel(k) }));
+  }, [items]);
+
   const filtered = items.filter(tx => {
+    if (monthFilter !== 'all' && tx.date?.slice(0, 7) !== monthFilter) return false;
     if (typeFilter !== 'all' && tx.type !== typeFilter) return false;
     if (accountFilter !== 'all') {
       const accId = Number(accountFilter);
@@ -7606,10 +7652,68 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
     return filtered.slice(start, start + effectivePageSize);
   }, [filtered, isAll, safeCurrentPage, effectivePageSize]);
 
-  const totalIncome = items.filter(x => x.type === 'income').reduce((s, x) => s + Number(x.amount || 0), 0);
-  const totalExpense = items.filter(x => x.type === 'expense').reduce((s, x) => s + Number(x.amount || 0), 0);
-  const totalTransfer = items.filter(x => x.type === 'transfer').reduce((s, x) => s + Number(x.amount || 0), 0);
+  // All-time totals (respecting account filter if selected)
+  const scopedBaseItems = useMemo(() => {
+    if (accountFilter === 'all') return items;
+    const accId = Number(accountFilter);
+    return items.filter(tx => Number(tx.account_id) === accId || Number(tx.to_account_id) === accId);
+  }, [items, accountFilter]);
+
+  const allTimeIncome = scopedBaseItems.filter(x => x.type === 'income').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const allTimeExpense = scopedBaseItems.filter(x => x.type === 'expense').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const allTimeTransfer = scopedBaseItems.filter(x => x.type === 'transfer').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const allTimeNet = allTimeIncome - allTimeExpense;
+
+  // This month's metrics (for comparison hint when All Months is active)
+  const thisMonthItems = scopedBaseItems.filter(x => x.date?.slice(0, 7) === currentMonthKey);
+  const thisMonthIncome = thisMonthItems.filter(x => x.type === 'income').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const thisMonthExpense = thisMonthItems.filter(x => x.type === 'expense').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const thisMonthTransfer = thisMonthItems.filter(x => x.type === 'transfer').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const thisMonthNet = thisMonthIncome - thisMonthExpense;
+
+  // Active month items (or all-time when monthFilter === 'all')
+  const activeScopeItems = useMemo(() => {
+    if (monthFilter === 'all') return scopedBaseItems;
+    return scopedBaseItems.filter(x => x.date?.slice(0, 7) === monthFilter);
+  }, [scopedBaseItems, monthFilter]);
+
+  const totalIncome = monthFilter === 'all'
+    ? allTimeIncome
+    : activeScopeItems.filter(x => x.type === 'income').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const totalExpense = monthFilter === 'all'
+    ? allTimeExpense
+    : activeScopeItems.filter(x => x.type === 'expense').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const totalTransfer = monthFilter === 'all'
+    ? allTimeTransfer
+    : activeScopeItems.filter(x => x.type === 'transfer').reduce((s, x) => s + Number(x.amount || 0), 0);
   const netCashflow = totalIncome - totalExpense;
+
+  const { expenseByCategory, incomeByCategory } = useMemo(() => {
+    const expMap = {};
+    const incMap = {};
+    let expSum = 0;
+    let incSum = 0;
+    for (const tx of activeScopeItems) {
+      const amt = Number(tx.amount || 0);
+      const cat = tx.category || 'Other';
+      if (tx.type === 'expense') {
+        expMap[cat] = (expMap[cat] || 0) + amt;
+        expSum += amt;
+      } else if (tx.type === 'income') {
+        incMap[cat] = (incMap[cat] || 0) + amt;
+        incSum += amt;
+      }
+    }
+    const toSortedList = (map, sum) => Object.entries(map)
+      .map(([category, amount]) => ({ category, amount, percent: sum > 0 ? (amount / sum) * 100 : 0 }))
+      .sort((a, b) => b.amount - a.amount);
+    return {
+      expenseByCategory: toSortedList(expMap, expSum),
+      incomeByCategory: toSortedList(incMap, incSum)
+    };
+  }, [activeScopeItems]);
+
+  const activePeriodLabel = monthFilter === 'all' ? 'All Time' : formatMonthLabel(monthFilter);
 
   const handleSave = async (form) => {
     let res;
@@ -7676,67 +7780,108 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
           <div className="stat-card-head">
             <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <span className="stat-icon-chip">📈</span>
-              <span>Total Income</span>
+              <span>{monthFilter === 'all' ? 'Total Income' : `${activePeriodLabel} Income`}</span>
             </span>
           </div>
           <strong className="stat-value text-emerald">+{money(totalIncome, settings)}</strong>
-          <small className="stat-hint">Active inflows</small>
+          <small className="stat-hint">
+            {monthFilter === 'all'
+              ? `${formatMonthLabel(currentMonthKey)}: +${money(thisMonthIncome, settings)}`
+              : `All-time total: +${money(allTimeIncome, settings)}`}
+          </small>
         </div>
 
         <div className="card stat-card stat-red cashflow-summary-card">
           <div className="stat-card-head">
             <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <span className="stat-icon-chip">📉</span>
-              <span>Total Expenses</span>
+              <span>{monthFilter === 'all' ? 'Total Expenses' : `${activePeriodLabel} Expenses`}</span>
             </span>
           </div>
           <strong className="stat-value text-red">-{money(totalExpense, settings)}</strong>
-          <small className="stat-hint">Outflows & spends</small>
+          <small className="stat-hint">
+            {monthFilter === 'all'
+              ? `${formatMonthLabel(currentMonthKey)}: -${money(thisMonthExpense, settings)}`
+              : `All-time total: -${money(allTimeExpense, settings)}`}
+          </small>
         </div>
 
         <div className={`card stat-card ${netCashflow >= 0 ? 'stat-teal tone-positive' : 'stat-red tone-negative'} cashflow-summary-card`}>
           <div className="stat-card-head">
             <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <span className="stat-icon-chip">💵</span>
-              <span>Net Cash Flow</span>
+              <span>{monthFilter === 'all' ? 'Net Cash Flow' : `${activePeriodLabel} Net`}</span>
             </span>
           </div>
           <strong className={`stat-value ${netCashflow >= 0 ? 'tone-positive' : 'tone-negative'}`}>
             {netCashflow >= 0 ? '+' : ''}{money(netCashflow, settings)}
           </strong>
-          <small className="stat-hint">{netCashflow >= 0 ? 'Net surplus' : 'Net deficit'}</small>
+          <small className="stat-hint">
+            {monthFilter === 'all'
+              ? `${formatMonthLabel(currentMonthKey)}: ${thisMonthNet >= 0 ? '+' : ''}${money(thisMonthNet, settings)}`
+              : `All-time total: ${allTimeNet >= 0 ? '+' : ''}${money(allTimeNet, settings)}`}
+          </small>
         </div>
 
         <div className="card stat-card stat-blue cashflow-summary-card">
           <div className="stat-card-head">
             <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
               <span className="stat-icon-chip">🔄</span>
-              <span>Transfers ⇄</span>
+              <span>{monthFilter === 'all' ? 'Transfers ⇄' : `${activePeriodLabel} Transfers`}</span>
             </span>
           </div>
           <strong className="stat-value text-blue">{money(totalTransfer, settings)}</strong>
-          <small className="stat-hint">Internal movements</small>
+          <small className="stat-hint">
+            {monthFilter === 'all'
+              ? `${formatMonthLabel(currentMonthKey)}: ${money(thisMonthTransfer, settings)}`
+              : `All-time total: ${money(allTimeTransfer, settings)}`}
+          </small>
         </div>
       </div>
 
       {/* Filter Panel - 2-Column Full Width Mobile Responsive Grid */}
       <div className="card cashflow-filter-panel">
-        <div className="cashflow-type-pills">
-          <button className={`pill ${typeFilter === 'all' ? 'active' : ''}`} onClick={() => { setTypeFilter('all'); setCurrentPage(1); }}>
-            All ({items.length})
-          </button>
-          <button className={`pill ${typeFilter === 'expense' ? 'active' : ''}`} onClick={() => { setTypeFilter('expense'); setCurrentPage(1); }}>
-            Expenses
-          </button>
-          <button className={`pill ${typeFilter === 'income' ? 'active' : ''}`} onClick={() => { setTypeFilter('income'); setCurrentPage(1); }}>
-            Income
-          </button>
-          <button className={`pill ${typeFilter === 'transfer' ? 'active' : ''}`} onClick={() => { setTypeFilter('transfer'); setCurrentPage(1); }}>
-            Transfers ⇄
+        <div className="cashflow-pills-header">
+          <div className="cashflow-type-pills">
+            <button className={`pill ${typeFilter === 'all' ? 'active' : ''}`} onClick={() => { setTypeFilter('all'); setCurrentPage(1); }}>
+              All ({filtered.length})
+            </button>
+            <button className={`pill ${typeFilter === 'expense' ? 'active' : ''}`} onClick={() => { setTypeFilter('expense'); setCurrentPage(1); }}>
+              Expenses
+            </button>
+            <button className={`pill ${typeFilter === 'income' ? 'active' : ''}`} onClick={() => { setTypeFilter('income'); setCurrentPage(1); }}>
+              Income
+            </button>
+            <button className={`pill ${typeFilter === 'transfer' ? 'active' : ''}`} onClick={() => { setTypeFilter('transfer'); setCurrentPage(1); }}>
+              Transfers ⇄
+            </button>
+          </div>
+          <button
+            type="button"
+            className={`pill monthly-report-pill ${showMonthlyBreakdown ? 'active' : ''}`}
+            onClick={() => setShowMonthlyBreakdown(prev => !prev)}
+            style={!showMonthlyBreakdown ? { borderColor: 'rgba(20, 184, 166, 0.4)', color: '#5eead4' } : {}}
+          >
+            📅 {showMonthlyBreakdown ? 'Hide Monthly Report' : 'Monthly & Category Report'}
           </button>
         </div>
 
         <div className="cashflow-filter-controls">
+          <div className="cashflow-filter-item">
+            <select
+              value={monthFilter}
+              onChange={e => { setMonthFilter(e.target.value); setCurrentPage(1); }}
+              className="cashflow-select"
+            >
+              <option value="all">🗓️ All Months (Total)</option>
+              {availableMonths.map(m => (
+                <option key={m.key} value={m.key}>
+                  {m.key === currentMonthKey ? `${m.label} (This Month)` : m.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="cashflow-filter-item">
             <select
               value={accountFilter}
@@ -7765,27 +7910,6 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
             </select>
           </div>
 
-          <div className="cashflow-filter-item search-item">
-            <div className="cashflow-search-wrap">
-              <input
-                type="text"
-                placeholder="🔍 Search transactions..."
-                value={searchTerm}
-                onChange={e => { setSearchTerm(e.target.value); setCurrentPage(1); }}
-                className="cashflow-input"
-              />
-              {searchTerm && (
-                <button
-                  type="button"
-                  onClick={() => { setSearchTerm(''); setCurrentPage(1); }}
-                  className="search-clear-btn"
-                >
-                  ×
-                </button>
-              )}
-            </div>
-          </div>
-
           <div className="cashflow-filter-item page-view-item">
             <div className="cashflow-pageview-wrap">
               <span className="pageview-label">View:</span>
@@ -7810,8 +7934,177 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
               </select>
             </div>
           </div>
+
+          <div className="cashflow-filter-item search-item">
+            <div className="cashflow-search-wrap">
+              <input
+                type="text"
+                placeholder="🔍 Search transactions..."
+                value={searchTerm}
+                onChange={e => { setSearchTerm(e.target.value); setCurrentPage(1); }}
+                className="cashflow-input"
+              />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => { setSearchTerm(''); setCurrentPage(1); }}
+                  className="search-clear-btn"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       </div>
+
+      {showMonthlyBreakdown && (
+        <div className="cashflow-monthly-report" style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginBottom: '16px' }}>
+          {/* Month-by-Month Summary Table */}
+          <div className="card" style={{ padding: 0, overflow: 'hidden', border: '1px solid #1e293b' }}>
+            <div style={{ padding: '14px 16px', borderBottom: '1px solid #1e293b', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '15px' }}>📅 Month-by-Month Cashflow & Total</h3>
+                <span className="muted" style={{ fontSize: '12px' }}>Click any month row to filter transactions &amp; category breakdown</span>
+              </div>
+              {monthFilter !== 'all' && (
+                <button type="button" className="secondary" style={{ fontSize: '12px', padding: '5px 10px' }} onClick={() => { setMonthFilter('all'); setCurrentPage(1); }}>
+                  Show All Months
+                </button>
+              )}
+            </div>
+            <div className="table-wrap" style={{ border: 'none', borderRadius: 0 }}>
+              <table style={{ width: '100%', minWidth: '580px', borderCollapse: 'collapse', fontSize: '13px' }}>
+                <thead>
+                  <tr style={{ background: '#0f172a', borderBottom: '1px solid #334155', textAlign: 'left' }}>
+                    <th style={{ padding: '10px 14px' }}>Month</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right' }}>Income</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right' }}>Expenses</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right' }}>Net Cashflow</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right' }}>Savings Rate</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right' }}>Transfers</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'center' }}>Txns</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    onClick={() => { setMonthFilter('all'); setCurrentPage(1); }}
+                    style={{
+                      cursor: 'pointer',
+                      borderBottom: '1px solid #334155',
+                      background: monthFilter === 'all' ? 'rgba(20, 184, 166, 0.12)' : 'rgba(15, 23, 42, 0.5)',
+                      fontWeight: 700
+                    }}
+                  >
+                    <td style={{ padding: '10px 14px', color: '#5eead4' }}>All-Time Total</td>
+                    <td style={{ padding: '10px 14px', textAlign: 'right', color: '#10b981' }}>+{money(allTimeIncome, settings)}</td>
+                    <td style={{ padding: '10px 14px', textAlign: 'right', color: '#ef4444' }}>-{money(allTimeExpense, settings)}</td>
+                    <td style={{ padding: '10px 14px', textAlign: 'right', color: allTimeNet >= 0 ? '#10b981' : '#ef4444' }}>
+                      {allTimeNet >= 0 ? '+' : ''}{money(allTimeNet, settings)}
+                    </td>
+                    <td style={{ padding: '10px 14px', textAlign: 'right', color: '#94a3b8' }}>
+                      {allTimeIncome > 0 ? `${(((allTimeIncome - allTimeExpense) / allTimeIncome) * 100).toFixed(1)}%` : '—'}
+                    </td>
+                    <td style={{ padding: '10px 14px', textAlign: 'right', color: '#38bdf8' }}>{money(allTimeTransfer, settings)}</td>
+                    <td style={{ padding: '10px 14px', textAlign: 'center', color: '#cbd5e1' }}>{scopedBaseItems.length}</td>
+                  </tr>
+                  {monthlySummaryRows.map(m => {
+                    const isSelected = monthFilter === m.key;
+                    return (
+                      <tr
+                        key={m.key}
+                        onClick={() => { setMonthFilter(isSelected ? 'all' : m.key); setCurrentPage(1); }}
+                        style={{
+                          cursor: 'pointer',
+                          borderBottom: '1px solid #1e293b',
+                          background: isSelected ? 'rgba(20, 184, 166, 0.14)' : 'transparent'
+                        }}
+                      >
+                        <td style={{ padding: '10px 14px', fontWeight: isSelected ? 700 : 500, color: isSelected ? '#5eead4' : '#f8fafc' }}>
+                          {m.label} {m.key === currentMonthKey && <span style={{ fontSize: '10px', color: '#14b8a6', marginLeft: '4px' }}>(Current)</span>}
+                        </td>
+                        <td style={{ padding: '10px 14px', textAlign: 'right', color: '#10b981', fontWeight: 600 }}>+{money(m.income, settings)}</td>
+                        <td style={{ padding: '10px 14px', textAlign: 'right', color: '#ef4444', fontWeight: 600 }}>-{money(m.expense, settings)}</td>
+                        <td style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 700, color: m.net >= 0 ? '#10b981' : '#ef4444' }}>
+                          {m.net >= 0 ? '+' : ''}{money(m.net, settings)}
+                        </td>
+                        <td style={{ padding: '10px 14px', textAlign: 'right', color: '#94a3b8' }}>
+                          {m.income > 0 ? `${m.savingsRate.toFixed(1)}%` : '—'}
+                        </td>
+                        <td style={{ padding: '10px 14px', textAlign: 'right', color: '#38bdf8' }}>{money(m.transfer, settings)}</td>
+                        <td style={{ padding: '10px 14px', textAlign: 'center', color: '#94a3b8' }}>{m.count}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Expense & Earning Category Breakdown for Selected Scope */}
+          <div className="cashflow-category-breakdown-grid">
+            <div className="card" style={{ padding: '14px 16px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                <h3 style={{ margin: 0, fontSize: '14px', color: '#f87171' }}>📉 Expenses by Category ({activePeriodLabel})</h3>
+                <strong style={{ fontSize: '13px', color: '#ef4444' }}>-{money(totalExpense, settings)}</strong>
+              </div>
+              {expenseByCategory.length === 0 ? (
+                <p className="muted" style={{ fontSize: '12px', margin: 0 }}>No expenses recorded in this period.</p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {expenseByCategory.map(item => (
+                    <div
+                      key={item.category}
+                      onClick={() => { setCategoryFilter(categoryFilter === item.category ? 'all' : item.category); setTypeFilter('expense'); setCurrentPage(1); }}
+                      style={{ cursor: 'pointer', padding: '4px 6px', borderRadius: '8px', background: categoryFilter === item.category ? 'rgba(239, 68, 68, 0.12)' : 'transparent' }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
+                        <span style={{ fontWeight: 600, color: '#e2e8f0' }}>{item.category}</span>
+                        <span style={{ color: '#f87171', fontWeight: 600 }}>
+                          {money(item.amount, settings)} <span style={{ color: '#64748b', fontWeight: 400 }}>({item.percent.toFixed(1)}%)</span>
+                        </span>
+                      </div>
+                      <div style={{ height: '6px', background: '#0f172a', borderRadius: '99px', overflow: 'hidden' }}>
+                        <div style={{ width: `${Math.min(100, item.percent)}%`, height: '100%', background: 'linear-gradient(90deg, #ef4444, #fb7185)', borderRadius: '99px' }} />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="card" style={{ padding: '14px 16px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                <h3 style={{ margin: 0, fontSize: '14px', color: '#34d399' }}>📈 Earnings by Category ({activePeriodLabel})</h3>
+                <strong style={{ fontSize: '13px', color: '#10b981' }}>+{money(totalIncome, settings)}</strong>
+              </div>
+              {incomeByCategory.length === 0 ? (
+                <p className="muted" style={{ fontSize: '12px', margin: 0 }}>No income recorded in this period.</p>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {incomeByCategory.map(item => (
+                    <div
+                      key={item.category}
+                      onClick={() => { setCategoryFilter(categoryFilter === item.category ? 'all' : item.category); setTypeFilter('income'); setCurrentPage(1); }}
+                      style={{ cursor: 'pointer', padding: '4px 6px', borderRadius: '8px', background: categoryFilter === item.category ? 'rgba(16, 185, 129, 0.12)' : 'transparent' }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
+                        <span style={{ fontWeight: 600, color: '#e2e8f0' }}>{item.category}</span>
+                        <span style={{ color: '#34d399', fontWeight: 600 }}>
+                          {money(item.amount, settings)} <span style={{ color: '#64748b', fontWeight: 400 }}>({item.percent.toFixed(1)}%)</span>
+                        </span>
+                      </div>
+                      <div style={{ height: '6px', background: '#0f172a', borderRadius: '99px', overflow: 'hidden' }}>
+                        <div style={{ width: `${Math.min(100, item.percent)}%`, height: '100%', background: 'linear-gradient(90deg, #10b981, #34d399)', borderRadius: '99px' }} />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Transactions Table Card with Horizontal Slide Toolbar */}
       <div className="card cashflow-table-card" style={{ padding: 0, overflow: 'hidden', border: '1px solid #1e293b' }}>

@@ -4004,6 +4004,14 @@ button:disabled {
   gap: 10px !important;
 }
 
+.cashflow-pills-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .cashflow-type-pills {
   display: flex;
   gap: 6px;
@@ -4011,6 +4019,22 @@ button:disabled {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   padding-bottom: 2px;
+  max-width: 100%;
+}
+
+.monthly-report-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .cashflow-type-pills {
+    width: 100%;
+  }
+  .monthly-report-pill {
+    width: 100%;
+    text-align: center;
+  }
 }
 
 .cashflow-type-pills::-webkit-scrollbar {
@@ -4025,9 +4049,25 @@ button:disabled {
   box-sizing: border-box !important;
 }
 
+.cashflow-category-breakdown-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+@media (max-width: 768px) {
+  .cashflow-category-breakdown-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .cashflow-filter-item {
   width: 100% !important;
   min-width: 0 !important;
+}
+
+.cashflow-filter-controls .search-item {
+  grid-column: span 2 !important;
 }
 
 .cashflow-select,
