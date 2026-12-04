@@ -2,8 +2,17 @@ delete process.env.ELECTRON_RUN_AS_NODE;
 
 const { app, BrowserWindow, shell, dialog, Notification, ipcMain } = require('electron');
 const path = require('path');
+const fs = require('fs');
 const { fork } = require('child_process');
 const http = require('http');
+
+function logStartup(msg) {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'desktop-startup.log'), `[${new Date().toISOString()}] ${msg}\n`);
+  } catch (_) {}
+}
 
 let autoUpdater = null;
 if (app.isPackaged) {
@@ -89,13 +98,16 @@ async function startServer() {
 }
 
 async function createWindow() {
+  logStartup('createWindow() start');
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 900,
     minHeight: 600,
+    center: true,
     title: 'NetWorth Tracker',
-    show: false,
+    show: true,
+    backgroundColor: '#070b14',
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -105,22 +117,24 @@ async function createWindow() {
 
   mainWindow.setMenuBarVisibility(false);
 
-  const revealWindow = () => {
-    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+  const revealWindow = (source) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+    logStartup(`revealWindow(${source}) visible=${mainWindow.isVisible()} bounds=${JSON.stringify(mainWindow.getBounds())}`);
   };
 
   // Register listeners BEFORE loadURL so ready-to-show can never be missed on fast loads
-  mainWindow.once('ready-to-show', revealWindow);
-  mainWindow.webContents.once('did-finish-load', revealWindow);
+  mainWindow.once('ready-to-show', () => revealWindow('ready-to-show'));
+  mainWindow.webContents.once('did-finish-load', () => revealWindow('did-finish-load'));
   mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDesc) => {
     console.error('did-fail-load:', errorCode, errorDesc);
-    revealWindow();
+    logStartup(`did-fail-load code=${errorCode} desc=${errorDesc}`);
+    revealWindow('did-fail-load');
   });
 
-  const showFallbackTimer = setTimeout(revealWindow, 1500);
+  const showFallbackTimer = setTimeout(() => revealWindow('fallback-timer'), 1500);
 
   mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
     shell.openExternal(targetUrl);
@@ -130,6 +144,7 @@ async function createWindow() {
   // Recover gracefully if renderer ever stalls or crashes on Windows
   mainWindow.webContents.on('render-process-gone', (event, details) => {
     console.error('Renderer process gone:', details?.reason);
+    logStartup(`render-process-gone reason=${details?.reason}`);
     const url = app.isPackaged ? `http://127.0.0.1:${SERVER_PORT}` : 'http://127.0.0.1:5173';
     if (details?.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.loadURL(url).catch(() => {});
@@ -138,16 +153,19 @@ async function createWindow() {
 
   mainWindow.on('unresponsive', () => {
     console.warn('MainWindow became unresponsive');
+    logStartup('MainWindow unresponsive');
   });
 
   mainWindow.on('closed', () => {
+    logStartup('MainWindow closed');
     clearTimeout(showFallbackTimer);
     mainWindow = null;
   });
 
   const url = app.isPackaged ? `http://127.0.0.1:${SERVER_PORT}` : 'http://127.0.0.1:5173';
+  logStartup(`loading URL ${url}`);
   await mainWindow.loadURL(url);
-  revealWindow();
+  revealWindow('post-loadURL');
 }
 
 function shutdownServer() {
@@ -274,6 +292,7 @@ if (gotTheLock) {
       }
       await createWindow();
     } catch (err) {
+      logStartup(`startup error: ${err?.stack || err?.message || err}`);
       dialog.showErrorBox('Startup Error', `Failed to start NetWorth Tracker:\n\n${err.message}`);
       app.quit();
     }
@@ -281,6 +300,7 @@ if (gotTheLock) {
 }
 
 app.on('window-all-closed', () => {
+  logStartup('app window-all-closed');
   shutdownServer();
   app.quit();
 });
