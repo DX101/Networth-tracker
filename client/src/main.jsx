@@ -7749,15 +7749,6 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
           <p>Track income, expenses, and internal bank transfers with automatic balance sync.</p>
         </div>
         <div className="cashflow-head-actions">
-          <button
-            type="button"
-            className={`privacy-btn ${isPrivacyActive(settings) ? 'privacy-active' : ''}`}
-            onClick={settings?.togglePrivacy}
-            title={isPrivacyActive(settings) ? "Show Transaction Amounts" : "Hide Transaction Amounts for Privacy"}
-          >
-            {isPrivacyActive(settings) ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
-            <span>{isPrivacyActive(settings) ? 'Hidden' : 'Hide'}</span>
-          </button>
           <button className="secondary header-action-btn cashflow-secondary-btn" onClick={onOpenCsvImport} title="Import CSV Transactions">
             📥 Import CSV
           </button>
