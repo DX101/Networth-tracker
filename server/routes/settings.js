@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { getDb } = require('../db');
+const { getDb, withSkipCloudSync } = require('../db');
 
 const FALLBACK_RATES = {
   INR: { USD: 93.95, EUR: 102.5, GBP: 121.0, AED: 25.5, CAD: 66.5, SGD: 70.0, JPY: 0.60 },
@@ -110,14 +110,16 @@ router.get('/live-rates', async (req, res) => {
     }
   }
 
-  // Auto-persist fresh rates to settings for this user
+  // Auto-persist fresh rates to settings for this user without triggering a cloud backup upload
   try {
     const db = getDb();
     const existing = db.prepare('SELECT exchange_rates FROM settings WHERE user_id = ?').get(userId);
     let current = {};
     try { current = JSON.parse(existing?.exchange_rates || '{}'); } catch(e) {}
     const merged = { ...current, ...rates };
-    db.prepare('UPDATE settings SET exchange_rates = ? WHERE user_id = ?').run(JSON.stringify(merged, null, 2), userId);
+    withSkipCloudSync(() => {
+      db.prepare('UPDATE settings SET exchange_rates = ? WHERE user_id = ?').run(JSON.stringify(merged, null, 2), userId);
+    });
   } catch (e) {}
 
   res.json(rates);

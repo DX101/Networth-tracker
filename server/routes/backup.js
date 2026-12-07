@@ -140,8 +140,8 @@ router.post('/upload/google', async (req, res) => {
     const drive = google.drive({ version: 'v3', auth: oauth2Client });
     const force = Boolean(req.body && req.body.force);
 
-    // Protect newer cloud transactions from being erased by a stale un-synced local DB
-    if (!force && !hasPendingSync()) {
+    // Protect newer cloud transactions/categories from being erased by a stale local DB
+    if (!force) {
       const liveList = await drive.files.list({
         q: "name = 'networth-live.db' and trashed = false",
         orderBy: 'modifiedTime desc',
@@ -149,7 +149,7 @@ router.post('/upload/google', async (req, res) => {
         fields: 'files(id, name, modifiedTime, size)'
       });
       const existingLive = liveList?.data?.files?.[0];
-      if (existingLive && existingLive.modifiedTime && fs.existsSync(DB_PATH)) {
+      if (existingLive && existingLive.modifiedTime && fs.existsSync(DB_PATH) && !hasPendingSync()) {
         const cloudModMs = new Date(existingLive.modifiedTime).getTime();
         const localModMs = fs.statSync(DB_PATH).mtimeMs;
         if (cloudModMs - localModMs > 30000) {
@@ -163,6 +163,13 @@ router.post('/upload/google', async (req, res) => {
 
     const result = await uploadToGoogleDrive(DB_PATH, { createSnapshot: true, force });
     if (!result.success) {
+      if (result.cloudNewer) {
+        return res.status(409).json({
+          cloudNewer: true,
+          pulledLatest: Boolean(result.pulledLatest),
+          error: result.error
+        });
+      }
       const msg = result.error || 'Backup failed';
       if (msg.includes('invalid_grant')) {
         return res.status(401).json({ error: 'Google Drive authorization expired. Please click "Reconnect" under Cloud Integrations to authorize again.' });

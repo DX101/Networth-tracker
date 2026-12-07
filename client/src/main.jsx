@@ -134,6 +134,19 @@ function mergeOfflineQueueIntoGet(path, baseData) {
     }
     return cloned;
   }
+  if (path === '/settings' && baseData && typeof baseData === 'object') {
+    const cloned = { ...baseData, categories: { ...(baseData.categories || {}) } };
+    for (const item of queue) {
+      if (item.path === '/categories' && item.method === 'POST' && item.body?.name && item.body?.type) {
+        const list = Array.isArray(cloned.categories[item.body.type]) ? [...cloned.categories[item.body.type]] : [];
+        if (!list.includes(item.body.name)) list.push(item.body.name);
+        cloned.categories[item.body.type] = list;
+      } else if (item.path === '/settings' && item.method === 'PUT' && item.body?.categories) {
+        cloned.categories = { ...item.body.categories };
+      }
+    }
+    return cloned;
+  }
   return baseData;
 }
 
@@ -152,12 +165,14 @@ async function flushOfflineQueue() {
   const token = localStorage.getItem('token');
   const baseUrl = getApiBase();
 
+  const isRemoteServer = baseUrl.startsWith('http') && !baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost');
+
   try {
     for (let i = 0; i < queue.length; i++) {
       const item = queue[i];
       try {
         const controller = new AbortController();
-        const tid = setTimeout(() => controller.abort(), 12000);
+        const tid = setTimeout(() => controller.abort(), isRemoteServer ? 45000 : 12000);
         const res = await fetch(`${baseUrl}${item.path}`, {
           method: item.method,
           signal: controller.signal,
@@ -207,7 +222,8 @@ async function api(path, options = {}) {
   const isQueueableWrite = ['POST', 'PUT', 'DELETE'].includes(method) && (
     path.startsWith('/cashflow') || path.startsWith('/assets') || path.startsWith('/liabilities') ||
     path.startsWith('/investments') || path.startsWith('/budgets') || path.startsWith('/goals') ||
-    path.startsWith('/subscriptions') || path.startsWith('/insurance')
+    path.startsWith('/subscriptions') || path.startsWith('/insurance') ||
+    path.startsWith('/categories') || path === '/settings'
   );
 
   const handleOfflineFallback = () => {
@@ -235,8 +251,9 @@ async function api(path, options = {}) {
   }
 
   let res;
+  const isRemoteServer = baseUrl.startsWith('http') && !baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost');
   const controller = !options.signal ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), options.timeoutMs || 15000) : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), options.timeoutMs || (isRemoteServer ? 45000 : 15000)) : null;
   try {
     res = await fetch(`${baseUrl}${path}`, {
       ...options,
@@ -3580,17 +3597,61 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
     finally { setSaving(false); }
   }
 
-  function addCategory() {
-    if (!newCat.trim()) return;
-    setCategories({ ...categories, [catType]: [...(categories[catType] || []), newCat.trim()] });
+  async function addCategory() {
+    const cleanName = newCat.trim();
+    if (!cleanName) return;
+    const currentList = categories[catType] || [];
+    if (currentList.some(c => c.toLowerCase() === cleanName.toLowerCase())) {
+      setError(`Category "${cleanName}" already exists under ${catType}.`);
+      return;
+    }
+    const updatedCategories = { ...categories, [catType]: [...currentList, cleanName] };
+    setCategories(updatedCategories);
     setNewCat('');
+    setError('');
+    try {
+      const res = await api('/categories', {
+        method: 'POST',
+        body: JSON.stringify({ name: cleanName, type: catType })
+      });
+      const cached = getCachedApiData('/settings');
+      if (cached && typeof cached === 'object') {
+        setCachedApiData('/settings', { ...cached, categories: updatedCategories });
+      }
+      if (res?._offlineQueued) {
+        showToast(`Saved "${cleanName}" locally (will sync when online)`, 'info');
+      } else {
+        showToast(`✓ Category "${cleanName}" saved`, 'success');
+      }
+    } catch (err) {
+      if (err.status === 409) {
+        showToast(`✓ Category "${cleanName}" already saved`, 'info');
+      } else {
+        setError(err.message || 'Failed to save category');
+      }
+    }
   }
 
-  function removeCategory(type, idx) {
+  async function removeCategory(type, idx) {
     if (confirm(`Are you sure you want to delete this ${type} category?`)) {
       const updated = [...(categories[type] || [])];
-      updated.splice(idx, 1);
-      setCategories({ ...categories, [type]: updated });
+      const [removed] = updated.splice(idx, 1);
+      const nextCategories = { ...categories, [type]: updated };
+      setCategories(nextCategories);
+      try {
+        const res = await api('/settings', { method: 'PUT', body: JSON.stringify({ ...settings, categories: nextCategories }) });
+        const cached = getCachedApiData('/settings');
+        if (cached && typeof cached === 'object') {
+          setCachedApiData('/settings', { ...cached, categories: nextCategories });
+        }
+        if (res?._offlineQueued) {
+          showToast(`Removed "${removed}" locally (will sync when online)`, 'info');
+        } else {
+          showToast(`✓ Removed "${removed}"`, 'success');
+        }
+      } catch (err) {
+        setError(err.message || 'Failed to remove category');
+      }
     }
   }
 
@@ -4207,8 +4268,13 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
           </div>
 
           <div className="cat-add">
-            <input placeholder={`New ${catType} category`} value={newCat} onChange={e => setNewCat(e.target.value)} />
-            <button className="cat-add-btn" onClick={addCategory}>Add</button>
+            <input
+              placeholder={`New ${catType} category`}
+              value={newCat}
+              onChange={e => setNewCat(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addCategory(); } }}
+            />
+            <button type="button" className="cat-add-btn" onClick={addCategory}>Add</button>
           </div>
         </div>
       )}
@@ -9476,14 +9542,23 @@ const [privacyMode, setPrivacyMode] = useState(() => {
 
     let loadedCurrency = 'INR';
 
-    // 1. Load user settings and categories immediately
-    api('/settings').then((data) => {
-      if (data?.settings) {
-        setSettings(data.settings || { currency: 'INR', date_format: 'DD/MM/YYYY' });
-        if (data.settings.currency) loadedCurrency = data.settings.currency;
+    // 0. Flush any pending offline queue items immediately on login/session start
+    const syncAndLoadSettings = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false && getOfflineQueue().length > 0) {
+        try { await flushOfflineQueue(); } catch (_) {}
       }
-      if (data?.categories) setCategories(data.categories || DEFAULT_CATEGORIES);
-    }).catch(console.error);
+      try {
+        const data = await api('/settings');
+        if (data?.settings) {
+          setSettings(data.settings || { currency: 'INR', date_format: 'DD/MM/YYYY' });
+          if (data.settings.currency) loadedCurrency = data.settings.currency;
+        }
+        if (data?.categories) setCategories(data.categories || DEFAULT_CATEGORIES);
+      } catch (err) {
+        console.error(err);
+      }
+    };
+    syncAndLoadSettings();
 
     // 2. Defer heavy background processing (subscriptions & foreign exchange rates)
     // so initial view loading, modal opening, and dropdown menus are silky smooth and never get frozen

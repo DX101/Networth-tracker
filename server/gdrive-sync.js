@@ -95,17 +95,19 @@ async function getSqliteMetricsFromBuffer(buf) {
         return 0;
       }
     };
-    const maxCashflowId = (() => {
+    const maxIdOf = (table) => {
       try {
-        const res = d.exec('SELECT COALESCE(MAX(id), 0) FROM cashflow');
+        const res = d.exec(`SELECT COALESCE(MAX(id), 0) FROM ${table}`);
         return Number(res?.[0]?.values?.[0]?.[0] || 0);
       } catch (_) {
         return 0;
       }
-    })();
+    };
     const metrics = {
       cashflowCount: countOf('cashflow'),
-      maxCashflowId,
+      maxCashflowId: maxIdOf('cashflow'),
+      categoriesCount: countOf('categories'),
+      maxCategoryId: maxIdOf('categories'),
       assetsCount: countOf('assets'),
       investmentsCount: countOf('investments'),
       liabilitiesCount: countOf('liabilities')
@@ -280,6 +282,7 @@ async function pullNewerFromGoogleDriveIfAvailable(targetDbPath, timeoutMs = 450
     const cloudHasMoreOrEqual = !localMetrics ||
       cloudMetrics.cashflowCount > localMetrics.cashflowCount ||
       cloudMetrics.maxCashflowId > localMetrics.maxCashflowId ||
+      cloudMetrics.categoriesCount > localMetrics.categoriesCount ||
       (cloudMetrics.cashflowCount === localMetrics.cashflowCount && cloudMetrics.assetsCount >= localMetrics.assetsCount);
 
     if (!cloudHasMoreOrEqual) return false;
@@ -294,6 +297,78 @@ async function pullNewerFromGoogleDriveIfAvailable(targetDbPath, timeoutMs = 450
       console.warn('[GDrive Sync] Boot cloud check skipped:', err.message);
     }
     return false;
+  }
+}
+
+async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb) {
+  try {
+    if (!isValidSqliteBuffer(cloudBuf)) return 0;
+    const SQL = await initSqlJs();
+    const cloudDb = new SQL.Database(cloudBuf);
+    const db = getDb();
+    const { withSkipCloudSync } = require('./db');
+
+    const cloudCats = (() => {
+      try {
+        const res = cloudDb.exec('SELECT name, type, user_id FROM categories WHERE user_id IS NOT NULL');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    const cloudCashflow = (() => {
+      try {
+        const res = cloudDb.exec('SELECT id, type, amount, category, date, description, is_recurring, frequency, account_id, to_account_id, adjust_balance, created_at, updated_at, user_id FROM cashflow');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    cloudDb.close();
+
+    let mergedCount = 0;
+    withSkipCloudSync(() => {
+      const tx = db.transaction(() => {
+        for (const [name, type, userId] of cloudCats) {
+          const exists = db.prepare('SELECT id FROM categories WHERE name = ? AND type = ? AND (user_id = ? OR user_id IS NULL)').get(name, type, userId);
+          if (!exists) {
+            db.prepare('INSERT INTO categories (name, type, user_id) VALUES (?, ?, ?)').run(name, type, userId);
+            mergedCount++;
+          }
+        }
+
+        const localRows = db.prepare('SELECT user_id, date, type, amount, category, description FROM cashflow').all();
+        const sig = (r) => `${r.user_id || 1}|${r.date || ''}|${r.type || ''}|${Number(r.amount || 0)}|${r.category || ''}|${r.description || ''}`;
+        const localSigs = new Set(localRows.map(sig));
+
+        for (const row of cloudCashflow) {
+          const [, type, amount, category, date, description, isRecurring, frequency, accountId, toAccountId, adjustBalance, createdAt, updatedAt, userId] = row;
+          const s = `${userId || 1}|${date || ''}|${type || ''}|${Number(amount || 0)}|${category || ''}|${description || ''}`;
+          if (!localSigs.has(s)) {
+            localSigs.add(s);
+            db.prepare(`
+              INSERT INTO cashflow (type, amount, category, date, description, is_recurring, frequency, account_id, to_account_id, adjust_balance, created_at, updated_at, user_id)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(type, amount, category, date, description || '', isRecurring || 0, frequency || null, accountId || null, toAccountId || null, adjustBalance ?? 1, createdAt || null, updatedAt || null, userId || 1);
+
+            const amt = Number(amount || 0);
+            const shouldAdjust = adjustBalance !== 0 && amt > 0;
+            if (shouldAdjust) {
+              if (type === 'expense' && accountId) {
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, accountId, userId || 1);
+              } else if (type === 'income' && accountId) {
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, accountId, userId || 1);
+              } else if (type === 'transfer' && accountId && toAccountId) {
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, accountId, userId || 1);
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, toAccountId, userId || 1);
+              }
+            }
+            mergedCount++;
+          }
+        }
+      });
+      tx();
+    });
+    return mergedCount;
+  } catch (err) {
+    console.warn('[GDrive Sync] Merge helper error:', err.message);
+    return 0;
   }
 }
 
@@ -313,7 +388,7 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
     return { success: false, error: 'Database file is empty or missing' };
   }
 
-  const localBuf = fs.readFileSync(targetDbPath);
+  let localBuf = fs.readFileSync(targetDbPath);
   if (!isValidSqliteBuffer(localBuf)) {
     return { success: false, error: 'Local database file failed integrity check' };
   }
@@ -349,23 +424,53 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
           isSyncing = false;
           return { success: false, skippedEmpty: true, error: 'Refused to overwrite cloud backup with an empty local database.' };
         }
-        const cloudModMs = existingLive.modifiedTime ? new Date(existingLive.modifiedTime).getTime() : 0;
-        const state = loadSyncState(targetDbPath);
-        const lastSyncMs = state.lastSyncAt ? new Date(state.lastSyncAt).getTime() : 0;
-        if (cloudModMs && (!lastSyncMs || cloudModMs - lastSyncMs > 15000)) {
-          const cloudBuf = await downloadDriveFileBuffer(drive, existingLive.id);
-          const cloudMetrics = await getSqliteMetricsFromBuffer(cloudBuf);
-          if (cloudMetrics && localMetrics && (cloudMetrics.cashflowCount > localMetrics.cashflowCount || cloudMetrics.maxCashflowId > localMetrics.maxCashflowId)) {
-            console.warn(`[GDrive Sync] Skipping upload: cloud networth-live.db has newer transactions (cloud=${cloudMetrics.cashflowCount}/${cloudMetrics.maxCashflowId} vs local=${localMetrics.cashflowCount}/${localMetrics.maxCashflowId}).`);
+        const cloudBuf = await downloadDriveFileBuffer(drive, existingLive.id);
+        const cloudMetrics = await getSqliteMetricsFromBuffer(cloudBuf);
+        const { hasPendingSync, getDb, reloadDb, flushDbToDisk } = require('./db');
+        const hasPending = hasPendingSync();
+        const cloudHasNewerAdds = cloudMetrics && localMetrics && (
+          cloudMetrics.maxCashflowId > localMetrics.maxCashflowId ||
+          cloudMetrics.maxCategoryId > localMetrics.maxCategoryId ||
+          cloudMetrics.cashflowCount > localMetrics.cashflowCount ||
+          cloudMetrics.categoriesCount > localMetrics.categoriesCount
+        );
+
+        if (cloudHasNewerAdds) {
+          if (!hasPending) {
+            // No local edits queued — pull newer cloud DB instead of overwriting it!
+            try { fs.copyFileSync(targetDbPath, targetDbPath + '.bak_pre_sync'); } catch (_) {}
+            fs.writeFileSync(targetDbPath, cloudBuf);
+            await reloadDb();
+            saveSyncState(targetDbPath, { lastSyncAt: existingLive.modifiedTime || new Date().toISOString(), lastError: null });
+            console.log(`[GDrive Sync] Pulled newer cloud DB instead of overwriting stale local (cloud=${cloudMetrics.cashflowCount}/${cloudMetrics.maxCashflowId} vs local=${localMetrics.cashflowCount}/${localMetrics.maxCashflowId}).`);
             isSyncing = false;
             return {
               success: false,
               cloudNewer: true,
-              error: 'Google Drive has newer transactions from another device. Restore latest first before overwriting.'
+              pulledLatest: true,
+              error: 'Google Drive has newer transactions/categories from another device. Local data has been updated automatically.'
+            };
+          }
+
+          // Concurrent edits on both local & cloud: refuse blind overwrite on background sync unless merged safely
+          const merged = await mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb);
+          if (merged > 0) {
+            flushDbToDisk();
+            localBuf = fs.readFileSync(targetDbPath);
+            console.log(`[GDrive Sync] Merged ${merged} newer cloud record(s) with local pending writes before upload.`);
+          } else {
+            console.warn(`[GDrive Sync] Skipping upload: cloud networth-live.db has newer data (cloud=${cloudMetrics.cashflowCount}/${cloudMetrics.maxCashflowId} vs local=${localMetrics.cashflowCount}/${localMetrics.maxCashflowId}).`);
+            isSyncing = false;
+            return {
+              success: false,
+              cloudNewer: true,
+              error: 'Google Drive has newer transactions/categories from another device. Click "Restore Latest" first so newer records are not erased.'
             };
           }
         }
-      } catch (_) {}
+      } catch (guardErr) {
+        console.warn('[GDrive Sync] Cloud comparison note:', guardErr.message);
+      }
     }
 
     let snapshotFileId = null;

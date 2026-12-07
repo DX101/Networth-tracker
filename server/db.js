@@ -13,6 +13,16 @@ const DB_PATH = path.join(DB_DIR, 'networth.db');
 let _rawDb = null;  // raw sql.js Database — used internally
 let _db = null;     // wrapped db with better-sqlite3-like API
 let inTransaction = false;
+let suppressCloudTrigger = 0;
+
+function withSkipCloudSync(fn) {
+  suppressCloudTrigger++;
+  try {
+    return fn();
+  } finally {
+    suppressCloudTrigger = Math.max(0, suppressCloudTrigger - 1);
+  }
+}
 
 /** Called once at startup. Returns a wrapped db ready for synchronous use. */
 async function initDb() {
@@ -35,7 +45,7 @@ async function initDb() {
     _rawDb = new SQL.Database();
   }
   _db = wrapDb();
-  initSchema(_db);
+  withSkipCloudSync(() => initSchema(_db));
 
   // Also pull newer cloud live DB on boot when local has no pending offline writes
   if (!dbMissingOrEmpty && !hasPendingSync()) {
@@ -103,6 +113,7 @@ function flushDbToDisk() {
 function saveDb() {
   if (!_rawDb || inTransaction) return;
   flushDbToDisk();
+  if (suppressCloudTrigger > 0) return;
   markPendingSync();
   scheduleGoogleDriveSync(DB_PATH);
 }
@@ -784,6 +795,7 @@ module.exports = {
   reloadDb,
   getDb,
   flushDbToDisk,
+  withSkipCloudSync,
   markPendingSync,
   clearPendingSync,
   hasPendingSync,

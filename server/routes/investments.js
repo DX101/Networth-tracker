@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { getDb, ensureInvestmentColumns } = require('../db');
+const { getDb, ensureInvestmentColumns, withSkipCloudSync } = require('../db');
 const { takeSnapshot } = require('./snapshots');
 
 function isFd(category) {
@@ -681,13 +681,15 @@ router.post('/sync-prices', async (req, res) => {
       try {
         const resolved = await resolveLivePrice(inv, usdRate);
         if (resolved && resolved.price !== undefined && resolved.price !== null) {
-          if (resolved.resolvedTicker && resolved.resolvedTicker !== inv.ticker && !/^\d+$/.test(resolved.resolvedTicker)) {
-            db.prepare("UPDATE investments SET current_price = ?, ticker = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-              .run(resolved.price, resolved.resolvedTicker, inv.id, userId);
-          } else {
-            db.prepare("UPDATE investments SET current_price = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-              .run(resolved.price, inv.id, userId);
-          }
+          withSkipCloudSync(() => {
+            if (resolved.resolvedTicker && resolved.resolvedTicker !== inv.ticker && !/^\d+$/.test(resolved.resolvedTicker)) {
+              db.prepare("UPDATE investments SET current_price = ?, ticker = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+                .run(resolved.price, resolved.resolvedTicker, inv.id, userId);
+            } else {
+              db.prepare("UPDATE investments SET current_price = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+                .run(resolved.price, inv.id, userId);
+            }
+          });
           updatedCount++;
         } else {
           failedList.push(inv.ticker || inv.asset_name);
