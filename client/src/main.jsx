@@ -1988,11 +1988,41 @@ function BudgetPlanner({ settings }) {
 function Modal({ title, fields, initial, onCancel, onSave, settings }) {
   const [form, setForm] = useState(initial || {});
   const [saving, setSaving] = useState(false);
+  const [fetchingQuote, setFetchingQuote] = useState(false);
   const [modalError, setModalError] = useState('');
   const initialId = initial?.id;
   useEffect(() => {
     setForm(initial || {});
   }, [initialId]);
+
+  async function handleFetchModalPrice() {
+    if (fetchingQuote) return;
+    setFetchingQuote(true);
+    setModalError('');
+    try {
+      const q = new URLSearchParams({
+        ticker: form.ticker || '',
+        name: form.asset_name || '',
+        category: form.category || '',
+        currency: form.currency || settings?.currency || 'INR'
+      });
+      const res = await api(`/investments/quote?${q.toString()}`, { timeoutMs: 25000 });
+      if (res && res.price !== undefined && res.price !== null) {
+        setForm(prev => ({
+          ...prev,
+          current_price: res.price,
+          ...(!prev.ticker && res.resolvedTicker ? { ticker: res.resolvedTicker } : {})
+        }));
+        showToast(`✓ Fetched live price (${res.source || 'market'}): ${res.price}`, 'success');
+      } else {
+        setModalError(res?.error || 'Could not fetch live price');
+      }
+    } catch (err) {
+      setModalError('Failed to fetch price: ' + (err.message || 'Network error'));
+    } finally {
+      setFetchingQuote(false);
+    }
+  }
 
   async function submit(e) {
     e.preventDefault();
@@ -2080,13 +2110,26 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                     style={{ width: 'auto' }}
                   />
                 )}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
                   <span>{fieldLabel}</span>
-                  {isPriceField && isForeignCurrency && (
-                    <span style={{ fontSize: '11px', color: '#38bdf8' }}>
-                      ({CURRENCIES[activeCurrency] || activeCurrency})
-                    </span>
-                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    {f.name === 'current_price' && !isFixedIncome(form.category) && (form.ticker || form.asset_name) && (
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={fetchingQuote}
+                        onClick={handleFetchModalPrice}
+                        style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
+                      >
+                        {fetchingQuote ? '⏳ Fetching...' : '⚡ Fetch Live'}
+                      </button>
+                    )}
+                    {isPriceField && isForeignCurrency && (
+                      <span style={{ fontSize: '11px', color: '#38bdf8' }}>
+                        ({CURRENCIES[activeCurrency] || activeCurrency})
+                      </span>
+                    )}
+                  </div>
                 </div>
                 {f.type === 'select' ? (
                   <select
@@ -2099,12 +2142,12 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                         if (f.name === 'category') {
                           if (isFdorRd(val)) {
                             if (!next.payout_frequency) next.payout_frequency = 'Payment on Maturity';
-                            if (!next.buy_date) next.buy_date = new Date().toISOString().split('T')[0];
+                            if (!next.buy_date) next.buy_date = getLocalDateStr();
                             next.quantity = 1;
                             next.ticker = '';
                           } else if (isBond(val)) {
                             if (!next.payout_frequency) next.payout_frequency = 'Payment on Maturity';
-                            if (!next.buy_date) next.buy_date = new Date().toISOString().split('T')[0];
+                            if (!next.buy_date) next.buy_date = getLocalDateStr();
                             if (!next.quantity) next.quantity = 1;
                             next.ticker = '';
                           }

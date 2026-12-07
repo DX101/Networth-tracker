@@ -66,7 +66,7 @@ function cleanStockTicker(raw, currency) {
   let t = String(raw).trim();
   const parenMatch = t.match(/\(([^)]+)\)/);
   if (parenMatch) t = parenMatch[1].trim();
-  t = t.replace(/[^\w\.\-\&\^]/g, '');
+  t = t.replace(/[^\w\.\-\&\^]/g, '').toUpperCase();
   const cur = (currency || 'INR').toUpperCase();
   if (cur === 'INR' && !t.includes('.') && !t.includes('^')) {
     t = t + '.NS';
@@ -88,6 +88,70 @@ async function pMap(items, mapper, concurrency = 6) {
   return results;
 }
 
+let cachedYahooAuth = { cookie: '', crumb: '', fetchedAt: 0 };
+
+async function getYahooAuth(force = false) {
+  if (!force && cachedYahooAuth.crumb && Date.now() - cachedYahooAuth.fetchedAt < 10 * 60 * 1000) {
+    return cachedYahooAuth;
+  }
+  try {
+    const fc = await fetch('https://fc.yahoo.com', {
+      headers: { 'User-Agent': BROWSER_HEADERS['User-Agent'] },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(4500)
+    });
+    const rawCookie = fc.headers.get('set-cookie') || '';
+    const cookie = rawCookie.split(';')[0];
+    if (!cookie) return null;
+    const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+    for (const host of hosts) {
+      const crRes = await fetch(`https://${host}/v1/test/getcrumb`, {
+        headers: { 'User-Agent': BROWSER_HEADERS['User-Agent'], Cookie: cookie },
+        signal: AbortSignal.timeout(4500)
+      });
+      if (crRes.ok) {
+        const crumb = (await crRes.text()).trim();
+        if (crumb && !crumb.includes('<')) {
+          cachedYahooAuth = { cookie, crumb, fetchedAt: Date.now() };
+          return cachedYahooAuth;
+        }
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function fetchYahooBatchQuotes(symbols) {
+  const map = new Map();
+  const list = Array.from(new Set(symbols.filter(Boolean)));
+  if (list.length === 0) return map;
+  const auth = await getYahooAuth();
+  if (!auth) return map;
+  for (let i = 0; i < list.length; i += 40) {
+    const chunk = list.slice(i, i + 40);
+    for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
+      try {
+        const url = `https://${host}/v7/finance/quote?symbols=${encodeURIComponent(chunk.join(','))}&crumb=${encodeURIComponent(auth.crumb)}`;
+        const resp = await fetch(url, {
+          headers: { ...BROWSER_HEADERS, Cookie: auth.cookie },
+          signal: AbortSignal.timeout(5000)
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          const results = data?.quoteResponse?.result || [];
+          for (const q of results) {
+            if (q?.symbol && q.regularMarketPrice !== undefined && q.regularMarketPrice !== null) {
+              map.set(q.symbol.toUpperCase(), { meta: q, resolvedSymbol: q.symbol });
+            }
+          }
+          break;
+        }
+      } catch (_) {}
+    }
+  }
+  return map;
+}
+
 async function fetchYahooChart(symbol) {
   if (!symbol) return null;
   const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
@@ -104,6 +168,50 @@ async function fetchYahooChart(symbol) {
           return { meta, resolvedSymbol: meta.symbol || symbol };
         }
       }
+    } catch (_) {}
+  }
+  const batch = await fetchYahooBatchQuotes([symbol]);
+  if (batch.has(symbol.toUpperCase())) {
+    return batch.get(symbol.toUpperCase());
+  }
+  return null;
+}
+
+async function fetchGoogleFinanceQuote(symbol, targetCur = 'INR') {
+  if (!symbol) return null;
+  const clean = String(symbol).trim().toUpperCase();
+  const candidates = [];
+  if (clean.endsWith('.NS')) candidates.push(`${clean.slice(0, -3)}:NSE`);
+  else if (clean.endsWith('.BO')) candidates.push(`${clean.slice(0, -3)}:BOM`);
+  else if (targetCur === 'INR') candidates.push(`${clean}:NSE`, `${clean}:BOM`);
+  else candidates.push(`${clean}:NASDAQ`, `${clean}:NYSE`);
+
+  for (const gSym of candidates) {
+    try {
+      const resp = await fetch(`https://www.google.com/finance/quote/${encodeURIComponent(gSym)}`, {
+        headers: {
+          'User-Agent': BROWSER_HEADERS['User-Agent'],
+          'Accept-Language': 'en-US,en;q=0.9',
+          Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+299'
+        },
+        signal: AbortSignal.timeout(4500)
+      });
+      if (!resp.ok) continue;
+      const html = await resp.text();
+      const attrMatch = html.match(/data-last-price="([0-9.,]+)"/);
+      const curAttrMatch = html.match(/data-currency-code="([A-Za-z]+)"/);
+      const classMatch = html.match(/YMlKec fxKbKc[^>]*>([^<]+)</);
+      const rawStr = attrMatch?.[1] || classMatch?.[1];
+      if (!rawStr) continue;
+      const num = Number(rawStr.replace(/[^0-9.]/g, ''));
+      if (!Number.isFinite(num) || num <= 0) continue;
+      let qCur = (curAttrMatch?.[1] || '').toUpperCase();
+      if (!qCur) {
+        if (rawStr.includes('₹') || gSym.endsWith(':NSE') || gSym.endsWith(':BOM')) qCur = 'INR';
+        else if (rawStr.includes('$')) qCur = 'USD';
+        else qCur = targetCur;
+      }
+      return { meta: { regularMarketPrice: num, currency: qCur }, resolvedSymbol: clean };
     } catch (_) {}
   }
   return null;
@@ -214,6 +322,9 @@ async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
       symbol = guessed;
       chart = await fetchYahooChart(symbol);
     }
+  }
+  if (!chart && (symbol || rawTicker)) {
+    chart = await fetchGoogleFinanceQuote(symbol || rawTicker, targetCur);
   }
 
   if (chart?.meta) {
@@ -814,13 +925,54 @@ router.post('/sync-prices', async (req, res) => {
 
     const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
 
+    // Fast batch pre-fetch via Yahoo v7 quote (falls back to resolveLivePrice per item for MFs/unmatched)
+    const batchCandidates = [];
+    for (const inv of rows) {
+      const isMf = inv.category && inv.category.toLowerCase().includes('mutual');
+      const rawTicker = (inv.ticker || '').trim();
+      if (!isMf && rawTicker && !/^\d{5,7}$/.test(rawTicker)) {
+        const sym = cleanStockTicker(rawTicker, inv.currency || baseCur);
+        if (sym) batchCandidates.push(sym);
+      }
+    }
+    const batchMap = await fetchYahooBatchQuotes(batchCandidates).catch(() => new Map());
+
     let updatedCount = 0;
     const failedList = [];
 
     // Parallel fetch with concurrency 6
     await pMap(rows, async (inv) => {
       try {
-        const resolved = await resolveLivePrice(inv, rates, baseCur);
+        const isMf = inv.category && inv.category.toLowerCase().includes('mutual');
+        const targetCur = (inv.currency || baseCur || 'INR').toUpperCase();
+        const rawTicker = (inv.ticker || '').trim();
+        let resolved = null;
+
+        if (!isMf && rawTicker && !/^\d{5,7}$/.test(rawTicker)) {
+          const sym = cleanStockTicker(rawTicker, targetCur);
+          const batchHit = sym ? batchMap.get(sym.toUpperCase()) : null;
+          if (batchHit?.meta) {
+            let rawPrice = Number(batchHit.meta.regularMarketPrice);
+            let qCur = batchHit.meta.currency || targetCur;
+            if (qCur === 'GBp') {
+              rawPrice = rawPrice / 100;
+              qCur = 'GBP';
+            } else {
+              qCur = String(qCur).toUpperCase();
+            }
+            if (Number.isFinite(rawPrice) && rawPrice > 0) {
+              const finalPrice = qCur !== targetCur
+                ? Number(convertCurrency(rawPrice, qCur, targetCur, rates, baseCur).toFixed(4))
+                : rawPrice;
+              resolved = { price: finalPrice, resolvedTicker: batchHit.resolvedSymbol || sym };
+            }
+          }
+        }
+
+        if (!resolved) {
+          resolved = await resolveLivePrice(inv, rates, baseCur);
+        }
+
         if (resolved && resolved.price !== undefined && resolved.price !== null) {
           withSkipCloudSync(() => {
             if (resolved.resolvedTicker && resolved.resolvedTicker !== inv.ticker && !/^\d+$/.test(resolved.resolvedTicker)) {
