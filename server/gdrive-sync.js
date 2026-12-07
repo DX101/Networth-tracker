@@ -348,13 +348,52 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb, localMaxCashfl
         return res?.[0]?.values || [];
       } catch (_) { return []; }
     })();
+    const cloudAssetsRows = (() => {
+      try {
+        const res = cloudDb.exec('SELECT id, name, category, current_value, currency, date_added, notes, created_at, user_id FROM assets');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    const cloudLiabRows = (() => {
+      try {
+        const res = cloudDb.exec('SELECT name, category, current_value, currency, interest_rate, minimum_payment, total_emis, remaining_emis, maturity_date, emi_day, date_added, notes, created_at, user_id FROM liabilities');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    const cloudGoalRows = (() => {
+      try {
+        const res = cloudDb.exec('SELECT name, target_amount, current_amount, target_date, color, icon, linked_asset_id, created_at, user_id FROM goals');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    const cloudSubRows = (() => {
+      try {
+        const res = cloudDb.exec('SELECT name, amount, category, frequency, next_due_date, active, created_at, user_id FROM subscriptions WHERE active = 1');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    const cloudInvRows = (() => {
+      try {
+        const res = cloudDb.exec('SELECT asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes, currency, ticker, created_at, user_id FROM investments');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    const cloudBudgetRows = (() => {
+      try {
+        const res = cloudDb.exec('SELECT category, monthly_limit, month, year, start_date, end_date, notes, created_at, user_id FROM budgets');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
+    const cloudInsRows = (() => {
+      try {
+        const res = cloudDb.exec('SELECT policy_name, provider, policy_type, policy_number, sum_assured, cash_value, premium_amount, premium_frequency, next_due_date, start_date, maturity_date, account_id, nominee, status, notes, created_at, user_id FROM insurance');
+        return res?.[0]?.values || [];
+      } catch (_) { return []; }
+    })();
     const cloudAssetsById = new Map();
-    try {
-      const aRes = cloudDb.exec('SELECT id, name, user_id FROM assets');
-      for (const [aid, aname, auid] of (aRes?.[0]?.values || [])) {
-        cloudAssetsById.set(`${auid || 1}:${aid}`, aname);
-      }
-    } catch (_) {}
+    for (const r of cloudAssetsRows) {
+      cloudAssetsById.set(`${r[8] || 1}:${r[0]}`, r[1]);
+    }
     const cloudCashflow = (() => {
       try {
         const res = cloudDb.exec('SELECT id, type, amount, category, date, description, is_recurring, frequency, account_id, to_account_id, adjust_balance, created_at, updated_at, user_id FROM cashflow');
@@ -364,6 +403,11 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb, localMaxCashfl
     cloudDb.close();
 
     const lastSyncMs = lastSyncIso ? new Date(lastSyncIso).getTime() : 0;
+    const isAfterSync = (ts) => {
+      if (!ts || !lastSyncMs) return false;
+      const ms = new Date(String(ts).replace(' ', 'T') + (String(ts).includes('Z') ? '' : 'Z')).getTime();
+      return !Number.isNaN(ms) && ms > lastSyncMs;
+    };
     let mergedCount = 0;
     withSkipCloudSync(() => {
       const tx = db.transaction(() => {
@@ -371,6 +415,35 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb, localMaxCashfl
           const exists = db.prepare('SELECT id FROM categories WHERE name = ? AND type = ? AND (user_id = ? OR user_id IS NULL)').get(name, type, userId);
           if (!exists) {
             db.prepare('INSERT INTO categories (name, type, user_id) VALUES (?, ?, ?)').run(name, type, userId);
+            mergedCount++;
+          }
+        }
+
+        // Safely merge assets created after lastSyncMs that do not already exist by (user_id, lower(name))
+        const existingAssetKeys = new Set(
+          db.prepare('SELECT user_id, name FROM assets').all()
+            .map(a => `${a.user_id || 1}:${String(a.name || '').trim().toLowerCase()}`)
+        );
+        for (const [aid, name, category, current_value, currency, date_added, notes, createdAt, uid] of cloudAssetsRows) {
+          const key = `${uid || 1}:${String(name || '').trim().toLowerCase()}`;
+          if (!existingAssetKeys.has(key) && isAfterSync(createdAt)) {
+            db.prepare('INSERT INTO assets (name, category, current_value, currency, date_added, notes, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .run(name, category, current_value || 0, currency || null, date_added || null, notes || '', uid || 1);
+            existingAssetKeys.add(key);
+            mergedCount++;
+          }
+        }
+
+        const existingLiabKeys = new Set(
+          db.prepare('SELECT user_id, name FROM liabilities').all()
+            .map(l => `${l.user_id || 1}:${String(l.name || '').trim().toLowerCase()}`)
+        );
+        for (const [name, category, current_value, currency, interest_rate, minimum_payment, total_emis, remaining_emis, maturity_date, emi_day, date_added, notes, createdAt, uid] of cloudLiabRows) {
+          const key = `${uid || 1}:${String(name || '').trim().toLowerCase()}`;
+          if (!existingLiabKeys.has(key) && isAfterSync(createdAt)) {
+            db.prepare('INSERT INTO liabilities (name, category, current_value, currency, interest_rate, minimum_payment, total_emis, remaining_emis, maturity_date, emi_day, date_added, notes, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(name, category, current_value || 0, currency || null, interest_rate ?? null, minimum_payment ?? null, total_emis ?? null, remaining_emis ?? null, maturity_date || null, emi_day ?? null, date_added || null, notes || '', uid || 1);
+            existingLiabKeys.add(key);
             mergedCount++;
           }
         }
@@ -392,6 +465,76 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb, localMaxCashfl
           }
           return localAssetIds.has(`${uid}:${cloudAssetId}`) ? cloudAssetId : null;
         };
+
+        const existingGoalKeys = new Set(
+          db.prepare('SELECT user_id, name FROM goals').all()
+            .map(g => `${g.user_id || 1}:${String(g.name || '').trim().toLowerCase()}`)
+        );
+        for (const [name, target_amount, current_amount, target_date, color, icon, linked_asset_id, createdAt, uid] of cloudGoalRows) {
+          const key = `${uid || 1}:${String(name || '').trim().toLowerCase()}`;
+          if (!existingGoalKeys.has(key) && isAfterSync(createdAt)) {
+            db.prepare('INSERT INTO goals (name, target_amount, current_amount, target_date, color, icon, linked_asset_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(name, target_amount || 0, current_amount || 0, target_date || null, color || null, icon || null, resolveLocalAssetId(uid, linked_asset_id), uid || 1);
+            existingGoalKeys.add(key);
+            mergedCount++;
+          }
+        }
+
+        const existingSubKeys = new Set(
+          db.prepare('SELECT user_id, name FROM subscriptions WHERE active = 1').all()
+            .map(s => `${s.user_id || 1}:${String(s.name || '').trim().toLowerCase()}`)
+        );
+        for (const [name, amount, category, frequency, next_due_date, active, createdAt, uid] of cloudSubRows) {
+          const key = `${uid || 1}:${String(name || '').trim().toLowerCase()}`;
+          if (!existingSubKeys.has(key) && isAfterSync(createdAt)) {
+            db.prepare('INSERT INTO subscriptions (name, amount, category, frequency, next_due_date, active, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .run(name, amount || 0, category || 'Subscriptions', frequency || 'monthly', next_due_date, active ?? 1, uid || 1);
+            existingSubKeys.add(key);
+            mergedCount++;
+          }
+        }
+
+        const existingInvKeys = new Set(
+          db.prepare('SELECT user_id, asset_name, buy_date, buy_price FROM investments').all()
+            .map(r => `${r.user_id || 1}|${String(r.asset_name || '').trim().toLowerCase()}|${r.buy_date || ''}|${Number(r.buy_price || 0)}`)
+        );
+        for (const [asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes, currency, ticker, createdAt, uid] of cloudInvRows) {
+          const key = `${uid || 1}|${String(asset_name || '').trim().toLowerCase()}|${buy_date || ''}|${Number(buy_price || 0)}`;
+          if (!existingInvKeys.has(key) && isAfterSync(createdAt)) {
+            db.prepare('INSERT INTO investments (asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes, currency, ticker, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(asset_name, category, buy_price || 0, current_price || 0, quantity || 1, buy_date || null, platform || '', notes || '', currency || null, ticker || '', uid || 1);
+            existingInvKeys.add(key);
+            mergedCount++;
+          }
+        }
+
+        const existingBudgetKeys = new Set(
+          db.prepare('SELECT user_id, category, month, year FROM budgets').all()
+            .map(b => `${b.user_id || 1}|${String(b.category || '').trim().toLowerCase()}|${b.month || ''}|${b.year || ''}`)
+        );
+        for (const [category, monthly_limit, month, year, start_date, end_date, notes, createdAt, uid] of cloudBudgetRows) {
+          const key = `${uid || 1}|${String(category || '').trim().toLowerCase()}|${month || ''}|${year || ''}`;
+          if (!existingBudgetKeys.has(key) && isAfterSync(createdAt)) {
+            db.prepare('INSERT INTO budgets (category, monthly_limit, month, year, start_date, end_date, notes, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(category, monthly_limit || 0, month ?? null, year ?? null, start_date || null, end_date || null, notes || '', uid || 1);
+            existingBudgetKeys.add(key);
+            mergedCount++;
+          }
+        }
+
+        const existingInsKeys = new Set(
+          db.prepare('SELECT user_id, policy_name, provider FROM insurance').all()
+            .map(p => `${p.user_id || 1}|${String(p.policy_name || '').trim().toLowerCase()}|${String(p.provider || '').trim().toLowerCase()}`)
+        );
+        for (const [policy_name, provider, policy_type, policy_number, sum_assured, cash_value, premium_amount, premium_frequency, next_due_date, start_date, maturity_date, account_id, nominee, status, notes, createdAt, uid] of cloudInsRows) {
+          const key = `${uid || 1}|${String(policy_name || '').trim().toLowerCase()}|${String(provider || '').trim().toLowerCase()}`;
+          if (!existingInsKeys.has(key) && isAfterSync(createdAt)) {
+            db.prepare('INSERT INTO insurance (policy_name, provider, policy_type, policy_number, sum_assured, cash_value, premium_amount, premium_frequency, next_due_date, start_date, maturity_date, account_id, nominee, status, notes, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(policy_name, provider, policy_type || 'term_life', policy_number || '', sum_assured || 0, cash_value || 0, premium_amount || 0, premium_frequency || 'annual', next_due_date || null, start_date || null, maturity_date || null, resolveLocalAssetId(uid, account_id), nominee || '', status || 'active', notes || '', uid || 1);
+            existingInsKeys.add(key);
+            mergedCount++;
+          }
+        }
 
         const localRows = db.prepare('SELECT user_id, date, type, amount, category, description, created_at FROM cashflow').all();
         const sig = (r) => `${r.user_id || 1}|${r.date || ''}|${r.type || ''}|${Number(r.amount || 0)}|${r.category || ''}|${r.description || ''}|${r.created_at || ''}`;
@@ -631,7 +774,7 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
     isSyncing = false;
     if (pendingSync || triggerPendingFollowUp) {
       pendingSync = false;
-      setTimeout(() => uploadToGoogleDrive(targetDbPath, { createSnapshot: false }), 1500);
+      setTimeout(() => uploadToGoogleDrive(targetDbPath, { createSnapshot: false, userId }), 1500);
     }
   }
 }

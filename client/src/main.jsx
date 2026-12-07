@@ -3678,7 +3678,14 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
     setSaving(true);
     setSaveSuccess(false);
     try {
-      await api('/settings', { method: 'PUT', body: JSON.stringify({ ...settings, categories }) });
+      const res = await api('/settings', { method: 'PUT', body: JSON.stringify({ ...settings, categories }) });
+      if (res?.settings) {
+        setSettings(res.settings);
+        if (res.categories) setCategories(res.categories);
+        setCachedApiData('/settings', { settings: res.settings, categories: res.categories || categories });
+      } else {
+        setCachedApiData('/settings', { settings, categories });
+      }
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 2500);
     } catch (err) { setError(err.message); }
@@ -9640,7 +9647,15 @@ function App() {
     let el = target;
     while (el && el !== document.body) {
       if (el.dataset?.noPageSwipe === 'true') return true;
+      if (el.tagName && ['INPUT', 'TEXTAREA', 'SELECT', 'OPTION'].includes(el.tagName.toUpperCase())) {
+        return true;
+      }
+      if (el.getAttribute && el.getAttribute('role') === 'dialog') {
+        return true;
+      }
       if (el.classList && (
+        el.classList.contains('modal-backdrop') ||
+        el.classList.contains('modal') ||
         el.classList.contains('recent-cashflow') ||
         el.classList.contains('cashflow-list-scroll') ||
         el.classList.contains('table-wrap') ||
