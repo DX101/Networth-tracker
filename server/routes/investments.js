@@ -211,10 +211,57 @@ async function fetchGoogleFinanceQuote(symbol, targetCur = 'INR') {
         else if (rawStr.includes('$')) qCur = 'USD';
         else qCur = targetCur;
       }
-      return { meta: { regularMarketPrice: num, currency: qCur }, resolvedSymbol: clean };
+      const prevMatch = html.match(/Previous close[\s\S]{0,200}?class="P6K39c"[^>]*>([^<]+)</i);
+      const prevNum = prevMatch ? Number(prevMatch[1].replace(/[^0-9.]/g, '')) : NaN;
+      const meta = { regularMarketPrice: num, currency: qCur };
+      if (Number.isFinite(prevNum) && prevNum > 0) meta.previousClose = prevNum;
+      return { meta, resolvedSymbol: clean };
     } catch (_) {}
   }
   return null;
+}
+
+function extractQuoteWithPrevClose(meta, targetCur, rates, baseCur) {
+  let rawPrice = Number(meta?.regularMarketPrice);
+  let rawPrev = Number(meta?.chartPreviousClose ?? meta?.previousClose ?? meta?.regularMarketPreviousClose);
+  let quoteCurrency = meta?.currency || targetCur;
+  if (quoteCurrency === 'GBp') {
+    rawPrice = rawPrice / 100;
+    if (Number.isFinite(rawPrev)) rawPrev = rawPrev / 100;
+    quoteCurrency = 'GBP';
+  } else {
+    quoteCurrency = String(quoteCurrency).toUpperCase();
+  }
+  if (!Number.isFinite(rawPrice) || rawPrice <= 0) return null;
+
+  const needsFx = quoteCurrency !== targetCur;
+  const price = needsFx
+    ? Number(convertCurrency(rawPrice, quoteCurrency, targetCur, rates, baseCur).toFixed(4))
+    : rawPrice;
+  const previousClose = (Number.isFinite(rawPrev) && rawPrev > 0)
+    ? (needsFx ? Number(convertCurrency(rawPrev, quoteCurrency, targetCur, rates, baseCur).toFixed(4)) : rawPrev)
+    : null;
+
+  return { price, previousClose, rawPrice, quoteCurrency };
+}
+
+function enrichInvestmentItem(item) {
+  const buyPrice = Number(item.buy_price || 0);
+  const curPrice = Number(item.current_price || 0);
+  const qty = Number(item.quantity || 0);
+  const prevClose = Number(item.previous_close);
+  const hasPrevClose = !isFixedIncomeCategory(item.category) && Number.isFinite(prevClose) && prevClose > 0;
+  const dayChange = hasPrevClose ? (curPrice - prevClose) : 0;
+  return {
+    ...item,
+    invested_amount: buyPrice * qty,
+    current_value: curPrice * qty,
+    pnl: (curPrice - buyPrice) * qty,
+    pnl_percent: buyPrice > 0 ? ((curPrice - buyPrice) / buyPrice * 100) : 0,
+    day_change: dayChange,
+    day_pnl: dayChange * qty,
+    day_change_percent: hasPrevClose ? ((dayChange / prevClose) * 100) : 0
+  };
 }
 
 async function searchYahooSymbol(query, targetCur = 'INR') {
@@ -286,12 +333,17 @@ async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
         if (mfRes.ok) {
           const mfData = await mfRes.json();
           const nav = Number(mfData?.data?.[0]?.nav);
+          const prevNav = Number(mfData?.data?.[1]?.nav);
           if (!isNaN(nav) && nav > 0) {
             const convertedNav = targetCur !== 'INR'
               ? Number(convertCurrency(nav, 'INR', targetCur, rates, baseCur).toFixed(4))
               : nav;
+            const convertedPrevNav = (!isNaN(prevNav) && prevNav > 0)
+              ? (targetCur !== 'INR' ? Number(convertCurrency(prevNav, 'INR', targetCur, rates, baseCur).toFixed(4)) : prevNav)
+              : null;
             return {
               price: convertedNav,
+              previousClose: convertedPrevNav,
               currency: targetCur,
               source: 'MFAPI',
               resolvedTicker: String(schemeCode),
@@ -328,26 +380,14 @@ async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
   }
 
   if (chart?.meta) {
-    let rawPrice = Number(chart.meta.regularMarketPrice);
-    let quoteCurrency = chart.meta.currency || targetCur;
-    if (quoteCurrency === 'GBp') {
-      rawPrice = rawPrice / 100;
-      quoteCurrency = 'GBP';
-    } else {
-      quoteCurrency = String(quoteCurrency).toUpperCase();
-    }
-
-    if (Number.isFinite(rawPrice)) {
-      let finalPrice = rawPrice;
-      if (quoteCurrency !== targetCur) {
-        finalPrice = Number(convertCurrency(rawPrice, quoteCurrency, targetCur, rates, baseCur).toFixed(4));
-      }
-
+    const parsed = extractQuoteWithPrevClose(chart.meta, targetCur, rates, baseCur);
+    if (parsed) {
       return {
-        price: finalPrice,
-        rawPrice,
+        price: parsed.price,
+        previousClose: parsed.previousClose,
+        rawPrice: parsed.rawPrice,
         currency: targetCur,
-        quoteCurrency,
+        quoteCurrency: parsed.quoteCurrency,
         resolvedTicker: chart.resolvedSymbol || symbol,
         source: 'Yahoo'
       };
@@ -365,14 +405,7 @@ router.get('/', (req, res) => {
     const db = getDb();
     ensureInvestmentColumns(db);
     const items = db.prepare('SELECT * FROM investments WHERE user_id = ? ORDER BY buy_date DESC').all(userId);
-    const enriched = items.map(item => ({
-      ...item,
-      invested_amount: item.buy_price * item.quantity,
-      current_value: item.current_price * item.quantity,
-      pnl: (item.current_price - item.buy_price) * item.quantity,
-      pnl_percent: item.buy_price > 0 ? ((item.current_price - item.buy_price) / item.buy_price * 100) : 0
-    }));
-    res.json(enriched);
+    res.json(items.map(enrichInvestmentItem));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -403,6 +436,7 @@ router.get('/quote', async (req, res) => {
       res.json({
         success: true,
         price: result.price,
+        previous_close: result.previousClose ?? null,
         currency: result.currency,
         resolvedTicker: result.resolvedTicker,
         source: result.source
@@ -424,13 +458,7 @@ router.get('/:id', (req, res) => {
     ensureInvestmentColumns(db);
     const item = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!item) return res.status(404).json({ error: 'Investment not found' });
-    res.json({
-      ...item,
-      invested_amount: item.buy_price * item.quantity,
-      current_value: item.current_price * item.quantity,
-      pnl: (item.current_price - item.buy_price) * item.quantity,
-      pnl_percent: item.buy_price > 0 ? ((item.current_price - item.buy_price) / item.buy_price * 100) : 0
-    });
+    res.json(enrichInvestmentItem(item));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -447,7 +475,8 @@ router.post('/', async (req, res) => {
       asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes,
       is_sip, sip_monthly, interest_rate, maturity_date, currency, ticker,
       tenure, payout_frequency, receiving_account_id, receiving_account_name,
-      source_account_id, source_account_name, deduct_from_source, last_interest_date
+      source_account_id, source_account_name, deduct_from_source, last_interest_date,
+      previous_close
     } = req.body;
 
     const cleanName = typeof asset_name === 'string' ? asset_name.trim() : '';
@@ -499,6 +528,14 @@ router.post('/', async (req, res) => {
     const nativeCost = isFd ? parsedBuyPrice : (overrideCost !== null ? overrideCost : (parsedBuyPrice * finalQty));
     const shouldDeduct = Boolean(deduct_from_source && srcAcc && nativeCost > 0);
 
+    const parsedPrevClose = (!isFixedIncomeCategory(cleanCategory) && previous_close !== undefined && previous_close !== null && previous_close !== '')
+      ? parseFiniteNumber(previous_close)
+      : null;
+    if (parsedPrevClose !== null && (Number.isNaN(parsedPrevClose) || parsedPrevClose < 0)) {
+      return res.status(400).json({ error: 'Previous close must be a non-negative number' });
+    }
+    const finalPrevClose = (parsedPrevClose !== null && parsedPrevClose > 0) ? parsedPrevClose : null;
+
     let insertedId;
     db.transaction(() => {
       const stmt = db.prepare(`
@@ -506,15 +543,15 @@ router.post('/', async (req, res) => {
           asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes,
           is_sip, sip_monthly, interest_rate, maturity_date, currency, ticker,
           tenure, payout_frequency, receiving_account_id, receiving_account_name,
-          source_account_id, source_account_name, last_interest_date, user_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          source_account_id, source_account_name, last_interest_date, previous_close, user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const result = stmt.run(
         cleanName, cleanCategory, parsedBuyPrice, finalCurPrice, finalQty,
         txDate, platform ? String(platform) : '', notes ? String(notes) : '',
         is_sip ? 1 : 0, parsedSip, parsedInterest, maturity_date || null, currency || null, finalTicker,
         tenure ? String(tenure) : '', finalPayout, recAcc ? recAcc.id : null, finalReceivingName,
-        srcAcc ? srcAcc.id : null, finalSourceName, last_interest_date || null,
+        srcAcc ? srcAcc.id : null, finalSourceName, last_interest_date || null, finalPrevClose,
         userId
       );
       insertedId = result.lastInsertRowid;
@@ -553,7 +590,7 @@ router.put('/:id', async (req, res) => {
       asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes,
       is_sip, sip_monthly, interest_rate, maturity_date, currency, ticker,
       tenure, payout_frequency, receiving_account_id, receiving_account_name,
-      source_account_id, source_account_name, last_interest_date
+      source_account_id, source_account_name, last_interest_date, previous_close
     } = req.body;
 
     const existing = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
@@ -569,10 +606,16 @@ router.put('/:id', async (req, res) => {
     const nextQty = isFd ? 1 : (quantity !== undefined ? parseFiniteNumber(quantity) : existing.quantity);
     const nextSip = sip_monthly !== undefined ? parseFiniteNumber(sip_monthly) : existing.sip_monthly;
     const nextInterest = interest_rate !== undefined ? parseFiniteNumber(interest_rate) : existing.interest_rate;
+    const parsedPrevClose = previous_close !== undefined
+      ? ((previous_close === null || previous_close === '') ? null : parseFiniteNumber(previous_close))
+      : existing.previous_close;
 
-    if (nextBuyPrice === null || Number.isNaN(nextBuyPrice) || nextBuyPrice < 0 || nextCurPrice === null || Number.isNaN(nextCurPrice) || nextCurPrice < 0 || (nextSip !== null && (Number.isNaN(nextSip) || nextSip < 0)) || (nextInterest !== null && (Number.isNaN(nextInterest) || nextInterest < 0))) {
+    if (nextBuyPrice === null || Number.isNaN(nextBuyPrice) || nextBuyPrice < 0 || nextCurPrice === null || Number.isNaN(nextCurPrice) || nextCurPrice < 0 || (nextSip !== null && (Number.isNaN(nextSip) || nextSip < 0)) || (nextInterest !== null && (Number.isNaN(nextInterest) || nextInterest < 0)) || (parsedPrevClose !== null && parsedPrevClose !== undefined && (Number.isNaN(parsedPrevClose) || parsedPrevClose < 0))) {
       return res.status(400).json({ error: 'Prices, SIP, and interest rate must be non-negative numbers' });
     }
+    const nextPrevClose = isFixedIncomeCategory(nextCategory)
+      ? null
+      : (parsedPrevClose !== null && parsedPrevClose !== undefined && parsedPrevClose > 0 ? parsedPrevClose : null);
     if (!isFd && (nextQty === null || Number.isNaN(nextQty) || nextQty <= 0)) {
       return res.status(400).json({ error: 'Quantity must be greater than 0' });
     }
@@ -614,7 +657,7 @@ router.put('/:id', async (req, res) => {
         asset_name = ?, category = ?, buy_price = ?, current_price = ?, 
         quantity = ?, buy_date = ?, platform = ?, notes = ?, is_sip = ?, sip_monthly = ?, interest_rate = ?, maturity_date = ?, currency = ?, ticker = ?,
         tenure = ?, payout_frequency = ?, receiving_account_id = ?, receiving_account_name = ?,
-        source_account_id = ?, source_account_name = ?, last_interest_date = ?, updated_at = datetime('now')
+        source_account_id = ?, source_account_name = ?, last_interest_date = ?, previous_close = ?, updated_at = datetime('now')
        WHERE id = ? AND user_id = ?
     `);
     stmt.run(
@@ -639,14 +682,19 @@ router.put('/:id', async (req, res) => {
       srcId,
       finalSourceName,
       last_interest_date !== undefined ? (last_interest_date || null) : (existing.last_interest_date ?? null),
+      nextPrevClose,
       req.params.id,
       userId
     );
 
-    // Sync current_price and ticker only across lots matching asset_name AND currency for this user
+    // Sync current_price, previous_close, and ticker only across lots matching asset_name AND currency for this user
     if (current_price !== undefined && nextCurPrice !== existing.current_price) {
       db.prepare("UPDATE investments SET current_price=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
         .run(nextCurPrice, nextName, nextCurrency || '', userId);
+    }
+    if (previous_close !== undefined && nextPrevClose !== existing.previous_close) {
+      db.prepare("UPDATE investments SET previous_close=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
+        .run(nextPrevClose, nextName, nextCurrency || '', userId);
     }
     if (ticker !== undefined && finalTicker !== existing.ticker && !isFd) {
       db.prepare("UPDATE investments SET ticker=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
@@ -655,7 +703,7 @@ router.put('/:id', async (req, res) => {
 
     await takeSnapshot(userId);
     const item = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
-    res.json(item);
+    res.json(enrichInvestmentItem(item));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -919,6 +967,7 @@ router.post('/sync-prices', async (req, res) => {
     const userId = requireUserId(req, res);
     if (!userId) return;
     const db = getDb();
+    ensureInvestmentColumns(db);
     const allRows = db.prepare('SELECT id, asset_name, category, ticker, currency, current_price FROM investments WHERE user_id = ?').all(userId);
     const rows = allRows.filter(inv => !isFixedIncomeCategory(inv.category) && ((inv.ticker && String(inv.ticker).trim()) || (inv.asset_name && String(inv.asset_name).trim())));
     if (rows.length === 0) return res.json({ message: 'No market-linked holdings to sync', updated: 0, total: 0, failed: [] });
@@ -952,19 +1001,13 @@ router.post('/sync-prices', async (req, res) => {
           const sym = cleanStockTicker(rawTicker, targetCur);
           const batchHit = sym ? batchMap.get(sym.toUpperCase()) : null;
           if (batchHit?.meta) {
-            let rawPrice = Number(batchHit.meta.regularMarketPrice);
-            let qCur = batchHit.meta.currency || targetCur;
-            if (qCur === 'GBp') {
-              rawPrice = rawPrice / 100;
-              qCur = 'GBP';
-            } else {
-              qCur = String(qCur).toUpperCase();
-            }
-            if (Number.isFinite(rawPrice) && rawPrice > 0) {
-              const finalPrice = qCur !== targetCur
-                ? Number(convertCurrency(rawPrice, qCur, targetCur, rates, baseCur).toFixed(4))
-                : rawPrice;
-              resolved = { price: finalPrice, resolvedTicker: batchHit.resolvedSymbol || sym };
+            const parsed = extractQuoteWithPrevClose(batchHit.meta, targetCur, rates, baseCur);
+            if (parsed) {
+              resolved = {
+                price: parsed.price,
+                previousClose: parsed.previousClose,
+                resolvedTicker: batchHit.resolvedSymbol || sym
+              };
             }
           }
         }
@@ -974,13 +1017,16 @@ router.post('/sync-prices', async (req, res) => {
         }
 
         if (resolved && resolved.price !== undefined && resolved.price !== null) {
+          const validPrevClose = (resolved.previousClose !== undefined && resolved.previousClose !== null && Number.isFinite(Number(resolved.previousClose)) && Number(resolved.previousClose) > 0)
+            ? Number(resolved.previousClose)
+            : null;
           withSkipCloudSync(() => {
             if (resolved.resolvedTicker && resolved.resolvedTicker !== inv.ticker && !/^\d+$/.test(resolved.resolvedTicker)) {
-              db.prepare("UPDATE investments SET current_price = ?, ticker = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-                .run(resolved.price, resolved.resolvedTicker, inv.id, userId);
+              db.prepare("UPDATE investments SET current_price = ?, previous_close = COALESCE(?, previous_close), ticker = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+                .run(resolved.price, validPrevClose, resolved.resolvedTicker, inv.id, userId);
             } else {
-              db.prepare("UPDATE investments SET current_price = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-                .run(resolved.price, inv.id, userId);
+              db.prepare("UPDATE investments SET current_price = ?, previous_close = COALESCE(?, previous_close), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+                .run(resolved.price, validPrevClose, inv.id, userId);
             }
           });
           updatedCount++;

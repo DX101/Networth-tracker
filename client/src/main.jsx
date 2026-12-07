@@ -554,6 +554,7 @@ function getDualCurrencyStats(item, settings) {
   const isForeign = item.currency && item.currency !== settings.currency;
   const isUsdStockTrackedInInr = !isForeign && (settings?.currency || 'INR') === 'INR' && item.ticker && !item.ticker.includes('.') && !item.ticker.includes(':');
   const usdRate = convertValue(1, 'USD', settings) || 94.0;
+  const rawDayPnl = Number(item.day_pnl || 0);
 
   if (isForeign) {
     return {
@@ -569,6 +570,8 @@ function getDualCurrencyStats(item, settings) {
       nativeValue: item.current_value,
       inrPnl: convertValue(item.pnl, item.currency, settings),
       nativePnl: item.pnl,
+      inrDayPnl: convertValue(rawDayPnl, item.currency, settings),
+      nativeDayPnl: rawDayPnl,
     };
   } else if (isUsdStockTrackedInInr) {
     return {
@@ -584,6 +587,8 @@ function getDualCurrencyStats(item, settings) {
       nativeValue: item.current_value / usdRate,
       inrPnl: item.pnl,
       nativePnl: item.pnl / usdRate,
+      inrDayPnl: rawDayPnl,
+      nativeDayPnl: rawDayPnl / usdRate,
     };
   }
 
@@ -600,7 +605,37 @@ function getDualCurrencyStats(item, settings) {
     nativeValue: item.current_value,
     inrPnl: item.pnl,
     nativePnl: item.pnl,
+    inrDayPnl: rawDayPnl,
+    nativeDayPnl: rawDayPnl,
   };
+}
+
+function DayPnlCell({ stats, percent, hasDay, showInrPrimary, settings, fontSize, subFontSize = '11px' }) {
+  if (!hasDay) {
+    return (
+      <td style={{ textAlign: 'right', color: '#64748b', fontSize }}>
+        —
+      </td>
+    );
+  }
+  const primaryVal = showInrPrimary ? stats.inrDayPnl : stats.nativeDayPnl;
+  const secondaryVal = showInrPrimary ? stats.nativeDayPnl : stats.inrDayPnl;
+  const primaryCur = showInrPrimary ? settings : { currency: stats.nativeCurrency };
+  const tone = primaryVal >= 0 ? '#10b981' : '#ef4444';
+  const pctNum = Number(percent || 0);
+  return (
+    <td style={{ textAlign: 'right', color: tone, fontSize }}>
+      <div>{(primaryVal > 0 ? '+' : '') + money(primaryVal, primaryCur)}</div>
+      {stats.hasDual && (
+        <div style={{ fontSize: subFontSize, opacity: 0.85, marginTop: '2px' }}>
+          {showInrPrimary
+            ? `${secondaryVal > 0 ? '+' : ''}${money(secondaryVal, { currency: stats.nativeCurrency })} ${stats.nativeCurrency}`
+            : `≈ ${secondaryVal > 0 ? '+' : ''}${money(secondaryVal, settings)}`}
+        </div>
+      )}
+      <small style={{ display: 'block' }}>{pctNum >= 0 ? '+' : ''}{pctNum.toFixed(2)}%</small>
+    </td>
+  );
 }
 
 function isFd(category) {
@@ -971,6 +1006,24 @@ function investmentCurrentValue(item, settings) {
 function investmentInvestedAmount(item, settings) {
   const val = Number(item.invested_amount ?? (Number(item.buy_price || 0) * Number(item.quantity || 0)));
   return settings ? convertValue(val, item.currency, settings) : val;
+}
+
+function investmentDayPnl(item, settings) {
+  if (!item || isFixedIncome(item.category)) return 0;
+  const prevClose = Number(item.previous_close);
+  if (!Number.isFinite(prevClose) || prevClose <= 0) return 0;
+  const qty = Number(item.quantity ?? item.total_quantity ?? 1);
+  const raw = (Number(item.current_price || 0) - prevClose) * qty;
+  return settings ? convertValue(raw, item.currency, settings) : raw;
+}
+
+function investmentPrevCloseValue(item, settings) {
+  if (!item || isFixedIncome(item.category)) return 0;
+  const prevClose = Number(item.previous_close);
+  if (!Number.isFinite(prevClose) || prevClose <= 0) return 0;
+  const qty = Number(item.quantity ?? item.total_quantity ?? 1);
+  const raw = prevClose * qty;
+  return settings ? convertValue(raw, item.currency, settings) : raw;
 }
 
 function Auth({ onLogin }) {
@@ -1768,8 +1821,11 @@ function CrudSummary({ title, rows, settings }) {
     const invested = rows.reduce((sum, row) => sum + investmentInvestedAmount(row, settings), 0);
     const current = rows.reduce((sum, row) => sum + investmentCurrentValue(row, settings), 0);
     const pnl = current - invested;
+    const dayPnl = rows.reduce((sum, row) => sum + investmentDayPnl(row, settings), 0);
+    const dayPrevVal = rows.reduce((sum, row) => sum + investmentPrevCloseValue(row, settings), 0);
+    const dayPct = dayPrevVal > 0 ? (dayPnl / dayPrevVal) * 100 : 0;
     return (
-      <div className="cards budget-cards" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))' }}>
+      <div className="cards budget-cards" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))' }}>
         <div className="card stat-card stat-purple">
           <div className="stat-card-head">
             <span className="stat-icon-chip">💼</span>
@@ -1785,6 +1841,14 @@ function CrudSummary({ title, rows, settings }) {
           </div>
           <strong className="stat-value">{money(invested, settings)}</strong>
           <small className="stat-hint">Total capital deployed</small>
+        </div>
+        <div className={`card stat-card ${dayPnl >= 0 ? 'stat-teal tone-positive' : 'stat-red tone-negative'}`}>
+          <div className="stat-card-head">
+            <span className="stat-icon-chip">📈</span>
+            <span>Day's P&L</span>
+          </div>
+          <strong className="stat-value">{dayPnl > 0 ? `+${money(dayPnl, settings)}` : money(dayPnl, settings)}</strong>
+          <small className="stat-hint">{dayPrevVal > 0 ? `${dayPct >= 0 ? '+' : ''}${dayPct.toFixed(2)}% today` : 'Sync prices to track'}</small>
         </div>
         <div className={`card stat-card ${pnl >= 0 ? 'stat-teal tone-positive' : 'stat-red tone-negative'}`}>
           <div className="stat-card-head">
@@ -2011,6 +2075,7 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
         setForm(prev => ({
           ...prev,
           current_price: res.price,
+          ...(res.previous_close > 0 ? { previous_close: res.previous_close } : {}),
           ...(!prev.ticker && res.resolvedTicker ? { ticker: res.resolvedTicker } : {})
         }));
         showToast(`✓ Fetched live price (${res.source || 'market'}): ${res.price}`, 'success');
@@ -2232,6 +2297,7 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
 
   const [nativePrice, setNativePrice] = useState(initialNative);
   const [inrPrice, setInrPrice] = useState(Number(initialInr.toFixed(2)));
+  const [fetchedPrevClose, setFetchedPrevClose] = useState(null);
   const [saving, setSaving] = useState(false);
   const [fetchingPrice, setFetchingPrice] = useState(false);
   const [error, setError] = useState('');
@@ -2253,6 +2319,7 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
       const res = await api(`/investments/quote?${q.toString()}`, { timeoutMs: 25000 });
       if (res && res.price !== undefined && res.price !== null) {
         handleNativeChange(res.price);
+        setFetchedPrevClose(res.previous_close > 0 ? res.previous_close : null);
         setFetchMsg(`Fetched live price via ${res.source || 'market'}: ${res.price}`);
       } else {
         setError(res?.error || 'Could not fetch live price');
@@ -2289,7 +2356,7 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
     }
     setSaving(true);
     try {
-      await onSave(finalPrice);
+      await onSave(finalPrice, fetchedPrevClose);
     } catch (err) {
       setError(err.message || 'Failed to update price');
       setSaving(false);
@@ -4703,6 +4770,7 @@ function PortfolioTracker({ settings, categories }) {
   const grouped = {};
   for (const r of rows) {
     const key = r.asset_name + '_' + (r.currency || '');
+    const rowPrevClose = Number(r.previous_close || 0);
     if (!grouped[key]) {
       grouped[key] = {
         asset_name: r.asset_name,
@@ -4712,10 +4780,12 @@ function PortfolioTracker({ settings, categories }) {
         total_quantity: 0,
         total_invested: 0,
         current_price: Number(r.current_price || 0),
+        previous_close: rowPrevClose > 0 ? rowPrevClose : null,
         lots: []
       };
     }
     if (!grouped[key].ticker && r.ticker) grouped[key].ticker = r.ticker;
+    if (!grouped[key].previous_close && rowPrevClose > 0) grouped[key].previous_close = rowPrevClose;
     grouped[key].lots.push(r);
     grouped[key].total_quantity += Number(r.quantity || 1);
     grouped[key].total_invested += Number(r.buy_price || 0) * Number(r.quantity || 1);
@@ -4726,6 +4796,9 @@ function PortfolioTracker({ settings, categories }) {
     g.current_value = g.current_price * g.total_quantity;
     g.pnl = g.current_value - g.total_invested;
     g.pnl_percent = g.total_invested > 0 ? (g.pnl / g.total_invested) * 100 : 0;
+    g.has_day_data = !isFixedIncome(g.category) && g.previous_close > 0;
+    g.day_pnl = g.has_day_data ? (g.current_price - g.previous_close) * g.total_quantity : 0;
+    g.day_change_percent = g.has_day_data ? ((g.current_price - g.previous_close) / g.previous_close) * 100 : 0;
     return g;
   });
 
@@ -5007,6 +5080,7 @@ function PortfolioTracker({ settings, categories }) {
                 <th style={{ textAlign: 'right' }}>Current Price</th>
                 <th style={{ textAlign: 'right' }}>Total Invested</th>
                 <th style={{ textAlign: 'right' }}>Current Value</th>
+                <th style={{ textAlign: 'right' }}>Day's P&L</th>
                 <th style={{ textAlign: 'right' }}>P&L</th>
                 <th style={{ textAlign: 'center' }}>Actions</th>
               </tr>
@@ -5066,6 +5140,13 @@ function PortfolioTracker({ settings, categories }) {
                           </div>
                         )}
                       </td>
+                      <DayPnlCell
+                        stats={stats}
+                        percent={p.day_change_percent}
+                        hasDay={p.has_day_data}
+                        showInrPrimary={showInrPrimary}
+                        settings={settings}
+                      />
                       <td style={{ textAlign: 'right', color: (showInrPrimary ? stats.inrPnl : stats.nativePnl) >= 0 ? '#10b981' : '#ef4444' }}>
                         {showInrPrimary ? (stats.inrPnl > 0 ? '+' : '') + money(stats.inrPnl, settings) : (stats.nativePnl > 0 ? '+' : '') + money(stats.nativePnl, { currency: stats.nativeCurrency })}
                         {stats.hasDual && (
@@ -5129,15 +5210,18 @@ function PortfolioTracker({ settings, categories }) {
                     </tr>
                     
                     {expandedAsset === p.asset_name + '_' + (p.currency || '') && p.lots.map(lot => {
+                      const lotQty = Number(lot.quantity || 1);
+                      const lotDayPnl = p.has_day_data ? (Number(p.current_price || 0) - Number(p.previous_close)) * lotQty : 0;
                       const lotStats = getDualCurrencyStats({
                         asset_name: p.asset_name,
                         currency: p.currency,
                         ticker: p.lots[0]?.ticker,
                         avg_buy_price: Number(lot.buy_price || 0),
                         current_price: Number(p.current_price || 0),
-                        total_invested: Number(lot.buy_price || 0) * Number(lot.quantity || 1),
-                        current_value: Number(p.current_price || 0) * Number(lot.quantity || 1),
-                        pnl: (Number(p.current_price || 0) - Number(lot.buy_price || 0)) * Number(lot.quantity || 1)
+                        total_invested: Number(lot.buy_price || 0) * lotQty,
+                        current_value: Number(p.current_price || 0) * lotQty,
+                        pnl: (Number(p.current_price || 0) - Number(lot.buy_price || 0)) * lotQty,
+                        day_pnl: lotDayPnl
                       }, settings);
 
                       return (
@@ -5173,6 +5257,15 @@ function PortfolioTracker({ settings, categories }) {
                             )}
                           </td>
                           <td></td>
+                          <DayPnlCell
+                            stats={lotStats}
+                            percent={p.day_change_percent}
+                            hasDay={p.has_day_data}
+                            showInrPrimary={showInrPrimary}
+                            settings={settings}
+                            fontSize="13px"
+                            subFontSize="10px"
+                          />
                           <td style={{ textAlign: 'right', fontSize: '13px' }}>
                             <div style={{ color: (showInrPrimary ? lotStats.inrPnl : lotStats.nativePnl) >= 0 ? '#10b981' : '#ef4444' }}>
                               {showInrPrimary ? (lotStats.inrPnl > 0 ? '+' : '') + money(lotStats.inrPnl, settings) : (lotStats.nativePnl > 0 ? '+' : '') + money(lotStats.nativePnl, { currency: lotStats.nativeCurrency })}
@@ -5237,7 +5330,7 @@ function PortfolioTracker({ settings, categories }) {
               })}
               {paginatedPortfolio.length === 0 && (
                 <tr>
-                  <td colSpan="9" style={{ textAlign: 'center', padding: '30px', color: '#64748b' }}>
+                  <td colSpan="10" style={{ textAlign: 'center', padding: '30px', color: '#64748b' }}>
                     {portfolio.length === 0 ? 'No investments found in your portfolio.' : 'No holdings found matching your filters.'}
                   </td>
                 </tr>
@@ -5276,8 +5369,12 @@ function PortfolioTracker({ settings, categories }) {
           asset={updatingPrice}
           settings={settings}
           onCancel={() => setUpdatingPrice(null)}
-          onSave={async (newPrice) => {
-            await api(`/investments/${updatingPrice.lots[0].id}`, { method: 'PUT', body: JSON.stringify({ ...updatingPrice.lots[0], current_price: newPrice }) });
+          onSave={async (newPrice, fetchedPrevClose) => {
+            const payload = { ...updatingPrice.lots[0], current_price: newPrice };
+            if (fetchedPrevClose !== null && fetchedPrevClose !== undefined && Number(fetchedPrevClose) > 0) {
+              payload.previous_close = fetchedPrevClose;
+            }
+            await api(`/investments/${updatingPrice.lots[0].id}`, { method: 'PUT', body: JSON.stringify(payload) });
             setUpdatingPrice(null);
             await load();
             setGraphRefresh((value) => value + 1);

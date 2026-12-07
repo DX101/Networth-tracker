@@ -605,6 +605,7 @@ function ensureInvestmentColumns(db) {
   if (!columns.includes('source_account_id')) db.exec('ALTER TABLE investments ADD COLUMN source_account_id INTEGER DEFAULT NULL');
   if (!columns.includes('source_account_name')) db.exec("ALTER TABLE investments ADD COLUMN source_account_name TEXT DEFAULT ''");
   if (!columns.includes('last_interest_date')) db.exec('ALTER TABLE investments ADD COLUMN last_interest_date TEXT DEFAULT NULL');
+  if (!columns.includes('previous_close')) db.exec('ALTER TABLE investments ADD COLUMN previous_close REAL DEFAULT NULL');
 }
 
 function ensureSettingsColumns(db) {
