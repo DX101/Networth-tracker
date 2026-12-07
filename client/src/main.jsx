@@ -2207,7 +2207,7 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
         category: asset.category || '',
         currency: asset.currency || settings.currency || 'INR'
       });
-      const res = await api(`/investments/quote?${q.toString()}`);
+      const res = await api(`/investments/quote?${q.toString()}`, { timeoutMs: 25000 });
       if (res && res.price !== undefined && res.price !== null) {
         handleNativeChange(res.price);
         setFetchMsg(`Fetched live price via ${res.source || 'market'}: ${res.price}`);
@@ -3665,7 +3665,15 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
       
       const newRates = { ...currentRates, ...rates };
       const newRatesJson = JSON.stringify(newRates, null, 2);
-      setSettings({ ...settings, exchange_rates: newRatesJson });
+      const nextSettings = { ...settings, exchange_rates: newRatesJson };
+      setSettings(nextSettings);
+      const cached = getCachedApiData('/settings');
+      if (cached && typeof cached === 'object') {
+        setCachedApiData('/settings', { ...cached, settings: nextSettings });
+      }
+      const summary = Object.entries(rates).map(([k, v]) => `1 ${k} = ${Number(v).toFixed(2)} ${settings.currency || 'INR'}`).join(', ');
+      if (summary) showToast(`✓ Live exchange rates updated (${summary})`, 'success');
+      else showToast('Could not fetch updated exchange rates right now.', 'info');
       
     } catch (e) {
       alert("Failed to fetch live rates: " + e.message);
@@ -4513,21 +4521,31 @@ function PortfolioTracker({ settings, categories }) {
   const [syncing, setSyncing] = useState(false);
   const [currencyView, setCurrencyView] = useState(() => localStorage.getItem('portfolio_currency_view') || 'inr');
 
-  async function syncPrices() {
+  async function syncPrices(silent = false) {
     setSyncing(true);
     try {
-      const result = await api('/investments/sync-prices', { method: 'POST' });
+      const result = await api('/investments/sync-prices', { method: 'POST', timeoutMs: 90000 });
+      try {
+        localStorage.setItem('last_price_sync_at_' + getActiveUserNamespace(), String(Date.now()));
+      } catch (_) {}
       if (result.updated > 0) {
         await load();
+        setGraphRefresh((value) => value + 1);
       }
-      const msg = result.updated > 0
-        ? `Successfully updated live prices for ${result.updated} of ${result.total || result.updated} assets!`
-        : (result.message || 'Auto-fetch complete.');
-      alert(msg);
+      if (!silent) {
+        const failNote = Array.isArray(result.failed) && result.failed.length > 0
+          ? ` (${result.failed.length} could not be fetched: ${result.failed.slice(0, 4).join(', ')}${result.failed.length > 4 ? '...' : ''})`
+          : '';
+        const msg = result.updated > 0
+          ? `Successfully updated live prices for ${result.updated} of ${result.total || result.updated} assets!${failNote}`
+          : (result.message || 'Auto-fetch complete.') + failNote;
+        alert(msg);
+      }
     } catch (err) {
-      alert('Failed to sync prices: ' + err.message);
+      if (!silent) alert('Failed to sync prices: ' + err.message);
+    } finally {
+      setSyncing(false);
     }
-    setSyncing(false);
   }
 
   async function load() {
@@ -4543,7 +4561,21 @@ function PortfolioTracker({ settings, categories }) {
     }
   }
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      await load();
+      if (cancelled || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+      try {
+        const key = 'last_price_sync_at_' + getActiveUserNamespace();
+        const lastSync = Number(localStorage.getItem(key) || 0);
+        if (Date.now() - lastSync > 15 * 60 * 1000) {
+          await syncPrices(true);
+        }
+      } catch (_) {}
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   async function save(form) {
     const payload = { ...form };
@@ -4633,12 +4665,14 @@ function PortfolioTracker({ settings, categories }) {
         asset_name: r.asset_name,
         category: r.category,
         currency: r.currency,
+        ticker: r.ticker || '',
         total_quantity: 0,
         total_invested: 0,
         current_price: Number(r.current_price || 0),
         lots: []
       };
     }
+    if (!grouped[key].ticker && r.ticker) grouped[key].ticker = r.ticker;
     grouped[key].lots.push(r);
     grouped[key].total_quantity += Number(r.quantity || 1);
     grouped[key].total_invested += Number(r.buy_price || 0) * Number(r.quantity || 1);
@@ -4841,7 +4875,7 @@ function PortfolioTracker({ settings, categories }) {
       <div className="page-head">
         <h1>Portfolio Manager</h1>
         <div style={{ display: 'flex', gap: '10px' }}>
-          <button className="secondary" onClick={syncPrices} disabled={syncing}>{syncing ? 'Syncing...' : 'Auto-Fetch Prices'}</button>
+          <button className="secondary" onClick={() => syncPrices(false)} disabled={syncing}>{syncing ? 'Syncing...' : 'Auto-Fetch Prices'}</button>
           <button onClick={() => setEditing({})}>Add Investment</button>
         </div>
       </div>

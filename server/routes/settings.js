@@ -105,29 +105,48 @@ router.get('/live-rates', async (req, res) => {
     if (symbolList.length === 0) return res.json({});
     
     const rates = {};
+    const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
     for (const sym of symbolList) {
-      try {
-        const ticker = `${sym}${base}=X`;
-        const response = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${ticker}`, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-            'Accept': 'application/json'
-          },
-          signal: AbortSignal.timeout(4000)
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
-          if (price !== undefined && price !== null && Number(price) > 0) {
-            rates[sym] = price;
-            continue;
+      let fetchedRate = null;
+      for (const host of hosts) {
+        try {
+          const ticker = `${sym}${base}=X`;
+          const response = await fetch(`https://${host}/v8/finance/chart/${ticker}`, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+              'Accept': 'application/json'
+            },
+            signal: AbortSignal.timeout(4500)
+          });
+          if (response.ok) {
+            const data = await response.json();
+            const price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+            if (price !== undefined && price !== null && Number(price) > 0) {
+              fetchedRate = Number(price);
+              break;
+            }
           }
+        } catch (e) {
+          console.warn(`Yahoo rate fetch failed (${host}) for ${sym}${base}=X:`, e.message);
         }
-      } catch (e) {
-        console.warn(`Yahoo rate fetch failed for ${sym}${base}=X:`, e.message);
       }
-      
-      if (FALLBACK_RATES[base] && FALLBACK_RATES[base][sym]) {
+
+      if (!fetchedRate) {
+        try {
+          const erRes = await fetch(`https://open.er-api.com/v6/latest/${encodeURIComponent(sym)}`, {
+            signal: AbortSignal.timeout(4500)
+          });
+          if (erRes.ok) {
+            const erData = await erRes.json();
+            const r = Number(erData?.rates?.[base]);
+            if (r > 0) fetchedRate = Number(r.toFixed(6));
+          }
+        } catch (_) {}
+      }
+
+      if (fetchedRate && fetchedRate > 0) {
+        rates[sym] = fetchedRate;
+      } else if (FALLBACK_RATES[base] && FALLBACK_RATES[base][sym]) {
         rates[sym] = FALLBACK_RATES[base][sym];
       }
     }

@@ -33,6 +33,20 @@ function isFdorRd(category) {
   return isFd(category) || isRd(category);
 }
 
+function isFixedIncomeCategory(category) {
+  if (!category) return false;
+  const s = String(category).trim().toLowerCase();
+  return (
+    isFdorRd(category) ||
+    s.includes('bond') ||
+    s.includes('debenture') ||
+    s.includes('nps') ||
+    s.includes('national pension') ||
+    s.includes('ppf') ||
+    s.includes('epf')
+  );
+}
+
 const BROWSER_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
   'Accept': 'application/json'
@@ -74,6 +88,55 @@ async function pMap(items, mapper, concurrency = 6) {
   return results;
 }
 
+async function fetchYahooChart(symbol) {
+  if (!symbol) return null;
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  for (const host of hosts) {
+    try {
+      const resp = await fetch(`https://${host}/v8/finance/chart/${encodeURIComponent(symbol)}`, {
+        headers: BROWSER_HEADERS,
+        signal: AbortSignal.timeout(4500)
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const meta = data?.chart?.result?.[0]?.meta;
+        if (meta && meta.regularMarketPrice !== undefined && meta.regularMarketPrice !== null) {
+          return { meta, resolvedSymbol: meta.symbol || symbol };
+        }
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function searchYahooSymbol(query, targetCur = 'INR') {
+  if (!query || String(query).trim().length < 2) return '';
+  const hosts = ['query1.finance.yahoo.com', 'query2.finance.yahoo.com'];
+  for (const host of hosts) {
+    try {
+      const url = `https://${host}/v1/finance/search?q=${encodeURIComponent(String(query).trim())}&quotesCount=6&newsCount=0`;
+      const resp = await fetch(url, {
+        headers: BROWSER_HEADERS,
+        signal: AbortSignal.timeout(4500)
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const quotes = (data?.quotes || []).filter(q => q?.symbol);
+        if (quotes.length === 0) continue;
+        if (targetCur === 'INR') {
+          const ns = quotes.find(q => q.symbol.endsWith('.NS'));
+          if (ns) return ns.symbol;
+          const bo = quotes.find(q => q.symbol.endsWith('.BO'));
+          if (bo) return bo.symbol;
+        }
+        const eq = quotes.find(q => ['EQUITY', 'ETF', 'CRYPTOCURRENCY'].includes(q.quoteType));
+        return (eq || quotes[0]).symbol;
+      }
+    } catch (_) {}
+  }
+  return '';
+}
+
 async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
   const isMf = inv.category && inv.category.toLowerCase().includes('mutual');
   const rawTicker = (inv.ticker || '').trim();
@@ -89,7 +152,7 @@ async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
         try {
           const searchRes = await fetch(`https://api.mfapi.in/mf/search?q=${encodeURIComponent(q)}`, {
             headers: BROWSER_HEADERS,
-            signal: AbortSignal.timeout(4000)
+            signal: AbortSignal.timeout(5000)
           });
           if (searchRes.ok) {
             const list = await searchRes.json();
@@ -110,7 +173,7 @@ async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
       try {
         const mfRes = await fetch(`https://api.mfapi.in/mf/${schemeCode}`, {
           headers: BROWSER_HEADERS,
-          signal: AbortSignal.timeout(4000)
+          signal: AbortSignal.timeout(5000)
         });
         if (mfRes.ok) {
           const mfData = await mfRes.json();
@@ -134,39 +197,50 @@ async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
     }
   }
 
-  // 2. Stocks & ETFs via Yahoo Finance
-  const symbol = cleanStockTicker(rawTicker || assetName, targetCur);
-  if (!symbol) return null;
+  // 2. Stocks, ETFs & Crypto via Yahoo Finance (direct chart -> Yahoo Search fallback)
+  let symbol = rawTicker ? cleanStockTicker(rawTicker, targetCur) : '';
+  let chart = symbol ? await fetchYahooChart(symbol) : null;
 
-  try {
-    const resp = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`, {
-      headers: BROWSER_HEADERS,
-      signal: AbortSignal.timeout(4000)
-    });
-    if (resp.ok) {
-      const data = await resp.json();
-      const meta = data?.chart?.result?.[0]?.meta;
-      const rawPrice = meta?.regularMarketPrice;
-      const quoteCurrency = (meta?.currency || targetCur).toUpperCase();
-
-      if (rawPrice !== undefined && rawPrice !== null) {
-        let finalPrice = Number(rawPrice);
-        if (quoteCurrency !== targetCur) {
-          finalPrice = Number(convertCurrency(rawPrice, quoteCurrency, targetCur, rates, baseCur).toFixed(4));
-        }
-
-        return {
-          price: finalPrice,
-          rawPrice,
-          currency: targetCur,
-          quoteCurrency,
-          resolvedTicker: symbol,
-          source: 'Yahoo'
-        };
-      }
+  if (!chart && assetName) {
+    const searchedSymbol = await searchYahooSymbol(rawTicker || assetName, targetCur);
+    if (searchedSymbol) {
+      symbol = searchedSymbol;
+      chart = await fetchYahooChart(symbol);
     }
-  } catch (e) {
-    // ignore
+  }
+  if (!chart && !rawTicker && assetName) {
+    const guessed = cleanStockTicker(assetName, targetCur);
+    if (guessed && guessed !== symbol) {
+      symbol = guessed;
+      chart = await fetchYahooChart(symbol);
+    }
+  }
+
+  if (chart?.meta) {
+    let rawPrice = Number(chart.meta.regularMarketPrice);
+    let quoteCurrency = chart.meta.currency || targetCur;
+    if (quoteCurrency === 'GBp') {
+      rawPrice = rawPrice / 100;
+      quoteCurrency = 'GBP';
+    } else {
+      quoteCurrency = String(quoteCurrency).toUpperCase();
+    }
+
+    if (Number.isFinite(rawPrice)) {
+      let finalPrice = rawPrice;
+      if (quoteCurrency !== targetCur) {
+        finalPrice = Number(convertCurrency(rawPrice, quoteCurrency, targetCur, rates, baseCur).toFixed(4));
+      }
+
+      return {
+        price: finalPrice,
+        rawPrice,
+        currency: targetCur,
+        quoteCurrency,
+        resolvedTicker: chart.resolvedSymbol || symbol,
+        source: 'Yahoo'
+      };
+    }
   }
 
   return null;
@@ -734,8 +808,9 @@ router.post('/sync-prices', async (req, res) => {
     const userId = requireUserId(req, res);
     if (!userId) return;
     const db = getDb();
-    const rows = db.prepare('SELECT id, asset_name, category, ticker, currency, current_price FROM investments WHERE ticker IS NOT NULL AND ticker != "" AND user_id = ?').all(userId);
-    if (rows.length === 0) return res.json({ message: 'No tickers to sync', updated: 0, total: 0 });
+    const allRows = db.prepare('SELECT id, asset_name, category, ticker, currency, current_price FROM investments WHERE user_id = ?').all(userId);
+    const rows = allRows.filter(inv => !isFixedIncomeCategory(inv.category) && ((inv.ticker && String(inv.ticker).trim()) || (inv.asset_name && String(inv.asset_name).trim())));
+    if (rows.length === 0) return res.json({ message: 'No market-linked holdings to sync', updated: 0, total: 0, failed: [] });
 
     const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
 
