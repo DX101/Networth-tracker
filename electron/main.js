@@ -252,6 +252,44 @@ function shutdownServer() {
   });
 }
 
+function ensureAutoUpdaterConfig() {
+  if (!autoUpdater || !app.isPackaged) return;
+  try {
+    const bundledConfig = path.join(process.resourcesPath, 'app-update.yml');
+    if (fs.existsSync(bundledConfig)) return;
+
+    let publishCfg = { provider: 'github', owner: 'DX101', repo: 'Networth-tracker' };
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(getAppRoot(), 'package.json'), 'utf8'));
+      const pub = Array.isArray(pkg?.build?.publish) ? pkg.build.publish[0] : pkg?.build?.publish;
+      if (pub && pub.owner && pub.repo) {
+        publishCfg = {
+          provider: pub.provider || 'github',
+          owner: pub.owner,
+          repo: pub.repo
+        };
+      }
+    } catch (_) {}
+
+    const userDataDir = app.getPath('userData');
+    fs.mkdirSync(userDataDir, { recursive: true });
+    const fallbackConfigPath = path.join(userDataDir, 'app-update.yml');
+    const ymlContent = [
+      `provider: ${publishCfg.provider}`,
+      `owner: ${publishCfg.owner}`,
+      `repo: ${publishCfg.repo}`,
+      'updaterCacheDirName: networth-tracker-v2-updater',
+      ''
+    ].join('\n');
+    fs.writeFileSync(fallbackConfigPath, ymlContent, 'utf8');
+    autoUpdater.updateConfigPath = fallbackConfigPath;
+    autoUpdater.setFeedURL(publishCfg);
+    logStartup(`autoUpdater configured via fallback ${fallbackConfigPath}`);
+  } catch (err) {
+    logStartup(`ensureAutoUpdaterConfig error: ${err?.message || err}`);
+  }
+}
+
 function sanitizeUpdaterError(err) {
   const raw = String(err?.message || err || '');
   if (raw.includes('latest.yml') || raw.includes('404')) {
@@ -259,6 +297,9 @@ function sanitizeUpdaterError(err) {
   }
   if (raw.includes('ERR_INTERNET_DISCONNECTED') || raw.includes('ENOTFOUND') || raw.includes('ETIMEDOUT')) {
     return 'Unable to reach update server. Please check your internet connection.';
+  }
+  if (raw.includes('app-update.yml')) {
+    return 'Update metadata could not be loaded cleanly. Please try again.';
   }
   if (raw.includes('HttpError')) {
     const first = raw.split('\n')[0];
@@ -280,8 +321,12 @@ ipcMain.handle('app:check-for-updates', async () => {
   }
   updateCheckInProgress = true;
   try {
+    ensureAutoUpdaterConfig();
     const res = await autoUpdater.checkForUpdates();
-    return { status: 'ok', version: res?.updateInfo?.version };
+    if (res?.isUpdateAvailable) {
+      return { status: 'available', version: res?.updateInfo?.version };
+    }
+    return { status: 'latest', version: res?.updateInfo?.version || app.getVersion() };
   } catch (err) {
     return { status: 'error', error: sanitizeUpdaterError(err) };
   } finally {
@@ -324,6 +369,7 @@ if (!gotTheLock) {
           await startServer();
 
           if (autoUpdater) {
+            ensureAutoUpdaterConfig();
             autoUpdater.autoDownload = true;
             autoUpdater.autoInstallOnAppQuit = true;
 
@@ -334,6 +380,7 @@ if (!gotTheLock) {
             });
 
             autoUpdater.on('update-available', (info) => {
+              logStartup(`autoUpdater: update-available version=${info?.version}`);
               if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('update:status', { status: 'available', version: info.version });
               }
@@ -355,6 +402,7 @@ if (!gotTheLock) {
             });
 
             autoUpdater.on('update-not-available', (info) => {
+              logStartup(`autoUpdater: update-not-available version=${info?.version}`);
               if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('update:status', { status: 'latest', version: info.version });
               }
@@ -362,6 +410,7 @@ if (!gotTheLock) {
 
             // Send non-blocking update banner to renderer instead of modal dialog (which can freeze Windows input focus)
             autoUpdater.on('update-downloaded', (info) => {
+              logStartup(`autoUpdater: update-downloaded version=${info?.version}`);
               updateDownloaded = true;
               if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('update:status', { status: 'downloaded', version: info.version });
@@ -375,6 +424,7 @@ if (!gotTheLock) {
             });
 
             autoUpdater.on('error', (err) => {
+              logStartup(`autoUpdater: error=${err?.message || err}`);
               console.error('AutoUpdater Error:', err);
               if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('update:status', { status: 'error', error: sanitizeUpdaterError(err) });

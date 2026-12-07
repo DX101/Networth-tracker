@@ -4010,7 +4010,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
             
             <div className="about-footer">
               <div className="about-version-text">
-                Version 2.4.2 • Built with ❤️
+                Version {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.5.6'} • Built with ❤️
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 {updateStatus?.status === 'downloaded' && (
@@ -4034,7 +4034,12 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                 )}
                 {updateStatus?.status === 'latest' && (
                   <span style={{ color: '#10b981', fontSize: '12px', fontWeight: 'bold' }}>
-                    ✓ You are on the latest version
+                    ✓ You are on the latest version (v{updateStatus.version || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.5.6')})
+                  </span>
+                )}
+                {updateStatus?.status === 'dev' && (
+                  <span style={{ color: '#94a3b8', fontSize: '12px' }}>
+                    {updateStatus.message || 'Update checks run in packaged desktop builds.'}
                   </span>
                 )}
                 {updateStatus?.status === 'error' && (
@@ -4063,7 +4068,10 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                       setCheckingUpdate(true);
                       setUpdateStatus({ status: 'checking' });
                       try {
-                        await window.electronAPI.checkForUpdates();
+                        const res = await window.electronAPI.checkForUpdates();
+                        if (res && res.status && res.status !== 'ok') {
+                          setUpdateStatus(prev => (prev?.status === 'downloading' || prev?.status === 'downloaded' ? prev : res));
+                        }
                       } catch (e) {
                         setUpdateStatus({ status: 'error', error: e.message });
                       } finally {
