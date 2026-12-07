@@ -1166,6 +1166,10 @@ td {
   gap: 14px;
 }
 
+.form-grid > .modal-actions {
+  grid-column: 1 / -1;
+}
+
 label {
   display: grid;
   gap: 7px;

@@ -3,8 +3,8 @@ require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') }
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const { initDb, DB_PATH } = require('./db');
-const { startCloudSyncScheduler } = require('./gdrive-sync');
+const { initDb, flushDbToDisk, DB_PATH } = require('./db');
+const { startCloudSyncScheduler, isCloudSyncBusy } = require('./gdrive-sync');
 const { authMiddleware } = require('./middleware/auth');
 
 const assetsRoutes = require('./routes/assets');
@@ -22,6 +22,7 @@ const insuranceRoutes = require('./routes/insurance');
 const backupRoutes = require('./routes/backup');
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3001;
 const CLIENT_BUILD_PATH = process.env.CLIENT_BUILD_PATH || path.join(__dirname, '..', 'client', 'dist');
 
@@ -78,9 +79,38 @@ app.get('*', (req, res, next) => {
 });
 
 // Initialise DB then start listening
+let httpServer = null;
+let isShuttingDown = false;
+
+async function gracefulShutdown() {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  const waitStart = Date.now();
+  while (isCloudSyncBusy() && Date.now() - waitStart < 2000) {
+    await new Promise(r => setTimeout(r, 100));
+  }
+  try { flushDbToDisk(); } catch (_) {}
+  if (httpServer) {
+    await new Promise(resolve => {
+      httpServer.close(() => resolve());
+      setTimeout(resolve, 1000);
+    });
+  }
+  if (typeof process.send === 'function') {
+    try { process.send({ type: 'shutdown-complete' }); } catch (_) {}
+  }
+  process.exit(0);
+}
+
+process.on('message', (msg) => {
+  if (msg && msg.type === 'shutdown') gracefulShutdown();
+});
+process.on('SIGTERM', gracefulShutdown);
+process.on('SIGINT', gracefulShutdown);
+
 initDb().then(() => {
   startCloudSyncScheduler(DB_PATH);
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT} (accessible locally and on LAN)`);
   });
 }).catch(err => {

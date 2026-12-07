@@ -3,7 +3,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { getDb, ensureUserColumns } = require('../db');
-const { JWT_SECRET } = require('../middleware/auth');
+const { JWT_SECRET, authMiddleware } = require('../middleware/auth');
 const { sendPasswordResetEmail } = require('../mailer');
 
 const router = express.Router();
@@ -23,10 +23,13 @@ router.post('/register', (req, res) => {
     const db = getDb();
     ensureUserColumns(db);
 
-    let { username, password, email } = req.body;
-    username = (username || '').trim();
-    password = (password || '').trim();
-    email = (email || '').trim().toLowerCase();
+    let { username, password, email } = req.body || {};
+    if (typeof username !== 'string' || typeof password !== 'string' || typeof email !== 'string') {
+      return res.status(400).json({ error: 'Username, email, and password must be strings' });
+    }
+    username = username.trim();
+    password = password.trim();
+    email = email.trim().toLowerCase();
 
     if (!username || !password) {
       return res.status(400).json({ error: 'Username and password are required' });
@@ -66,7 +69,7 @@ router.post('/register', (req, res) => {
       `).run(user.id);
     } catch (e) {}
 
-    const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, username: user.username, token_version: user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d' });
 
     res.status(201).json({ token, user });
   } catch (err) {
@@ -80,9 +83,10 @@ router.post('/login', (req, res) => {
     const db = getDb();
     ensureUserColumns(db);
 
-    let { username, password } = req.body;
-    const identifier = (username || req.body.email || '').trim();
-    password = (password || '').trim();
+    let { username, password } = req.body || {};
+    const rawId = username ?? req.body?.email;
+    const identifier = typeof rawId === 'string' ? rawId.trim() : '';
+    password = typeof password === 'string' ? password.trim() : '';
 
     if (!identifier || !password) {
       return res.status(400).json({ error: 'Username/email and password are required' });
@@ -99,7 +103,7 @@ router.post('/login', (req, res) => {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
 
-    const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET, { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, username: user.username, token_version: user.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d' });
 
     res.json({
       token,
@@ -116,87 +120,87 @@ router.post('/login', (req, res) => {
 });
 
 // GET /api/auth/me — verify token and return current user
-router.get('/me', (req, res) => {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Not authenticated' });
-  }
+router.get('/me', authMiddleware, (req, res) => {
   try {
-    const decoded = jwt.verify(header.split(' ')[1], JWT_SECRET);
     const db = getDb();
     ensureUserColumns(db);
 
-    const user = db.prepare('SELECT id, username, email, created_at FROM users WHERE id = ?').get(decoded.id);
+    const user = db.prepare('SELECT id, username, email, created_at FROM users WHERE id = ?').get(req.user.id);
     if (!user) return res.status(401).json({ error: 'User not found' });
     res.json({ user });
   } catch (err) {
-    return res.status(401).json({ error: 'Invalid token' });
+    return res.status(500).json({ error: err.message });
   }
 });
 
 // POST /api/auth/change-password (Authenticated)
-router.post('/change-password', (req, res) => {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Not authenticated' });
-  }
+router.post('/change-password', authMiddleware, (req, res) => {
   try {
-    const decoded = jwt.verify(header.split(' ')[1], JWT_SECRET);
     const db = getDb();
     ensureUserColumns(db);
 
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.id);
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    const { current_password, new_password } = req.body;
-    if (!current_password || !new_password) {
+    const { current_password, new_password } = req.body || {};
+    if (typeof current_password !== 'string' || typeof new_password !== 'string' || !current_password.trim() || !new_password.trim()) {
       return res.status(400).json({ error: 'Current password and new password are required' });
     }
-    if (new_password.length < 4) {
+    const cleanCurrent = current_password.trim();
+    const cleanNew = new_password.trim();
+    if (cleanNew.length < 4) {
       return res.status(400).json({ error: 'New password must be at least 4 characters long' });
     }
 
-    const valid = bcrypt.compareSync(current_password, user.password_hash);
+    const valid = bcrypt.compareSync(cleanCurrent, user.password_hash);
     if (!valid) {
       return res.status(400).json({ error: 'Current password is incorrect' });
     }
 
-    const newHash = bcrypt.hashSync(new_password, 10);
-    db.prepare("UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expiry = NULL WHERE id = ?").run(newHash, user.id);
+    const newHash = bcrypt.hashSync(cleanNew, 10);
+    const nextVersion = (user.token_version ?? 0) + 1;
+    db.prepare("UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expiry = NULL, token_version = ? WHERE id = ?").run(newHash, nextVersion, user.id);
+    const token = jwt.sign({ id: user.id, username: user.username, token_version: nextVersion }, JWT_SECRET, { expiresIn: '30d' });
 
-    res.json({ success: true, message: 'Password updated successfully' });
+    res.json({ success: true, message: 'Password updated successfully', token });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // POST /api/auth/update-profile (Authenticated: change username or email)
-router.post('/update-profile', (req, res) => {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Not authenticated' });
-  }
+router.post('/update-profile', authMiddleware, (req, res) => {
   try {
-    const decoded = jwt.verify(header.split(' ')[1], JWT_SECRET);
     const db = getDb();
     ensureUserColumns(db);
 
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.id);
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
     if (!user) return res.status(404).json({ error: 'User not found' });
 
-    let { username, email } = req.body;
-    username = username !== undefined ? String(username).trim() : user.username;
-    email = email !== undefined ? String(email).trim().toLowerCase() : user.email;
-
-    if (username && username.length < 2) {
-      return res.status(400).json({ error: 'Username must be at least 2 characters long' });
+    let { username, email } = req.body || {};
+    if (username !== undefined) {
+      if (typeof username !== 'string' || username.trim().length < 2) {
+        return res.status(400).json({ error: 'Username must be at least 2 characters long' });
+      }
+      username = username.trim();
+    } else {
+      username = user.username;
     }
-    if (email && !EMAIL_REGEX.test(email)) {
-      return res.status(400).json({ error: 'Please enter a valid email address' });
+
+    if (email !== undefined) {
+      if (typeof email !== 'string' || !email.trim()) {
+        return res.status(400).json({ error: 'Email cannot be empty' });
+      }
+      email = email.trim().toLowerCase();
+      if (!EMAIL_REGEX.test(email)) {
+        return res.status(400).json({ error: 'Please enter a valid email address' });
+      }
+    } else {
+      email = user.email;
     }
 
     // Check if new username taken by another user
-    if (username && username.toLowerCase() !== user.username.toLowerCase()) {
+    if (username.toLowerCase() !== user.username.toLowerCase()) {
       const existing = db.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?').get(username, user.id);
       if (existing) return res.status(409).json({ error: 'Username already in use by another account' });
     }
@@ -208,14 +212,14 @@ router.post('/update-profile', (req, res) => {
     }
 
     db.prepare('UPDATE users SET username = ?, email = ? WHERE id = ?').run(username, email || null, user.id);
-    const updated = db.prepare('SELECT id, username, email, created_at FROM users WHERE id = ?').get(user.id);
-    const newToken = jwt.sign({ id: updated.id, username: updated.username }, JWT_SECRET, { expiresIn: '30d' });
+    const updated = db.prepare('SELECT id, username, email, token_version, created_at FROM users WHERE id = ?').get(user.id);
+    const newToken = jwt.sign({ id: updated.id, username: updated.username, token_version: updated.token_version ?? 0 }, JWT_SECRET, { expiresIn: '30d' });
 
     res.json({
       success: true,
       message: 'Profile updated successfully',
       token: newToken,
-      user: updated
+      user: { id: updated.id, username: updated.username, email: updated.email, created_at: updated.created_at }
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -228,25 +232,20 @@ router.post('/forgot-password', async (req, res) => {
     const db = getDb();
     ensureUserColumns(db);
 
-    const identifier = (req.body.email || req.body.username || req.body.identifier || '').trim();
+    const rawId = req.body?.email ?? req.body?.username ?? req.body?.identifier;
+    const identifier = typeof rawId === 'string' ? rawId.trim() : '';
     if (!identifier) {
       return res.status(400).json({ error: 'Please enter your registered email or username' });
     }
 
+    const genericSuccess = {
+      success: true,
+      message: 'If an account with a linked email matches that identifier, password reset instructions have been sent.'
+    };
+
     const user = db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?) OR LOWER(username) = LOWER(?)').get(identifier, identifier);
-
-    // If no user found, return generic success to prevent account enumeration
-    if (!user) {
-      return res.json({
-        success: true,
-        message: 'If an account matches that email or username, password reset instructions have been generated.'
-      });
-    }
-
-    if (!user.email) {
-      return res.status(400).json({
-        error: `No email address is linked to account "${user.username}". Please contact administrator or log in to link an email.`
-      });
+    if (!user || !user.email) {
+      return res.json(genericSuccess);
     }
 
     // Generate secure 32-byte token valid for 1 hour
@@ -269,23 +268,18 @@ router.post('/forgot-password', async (req, res) => {
       console.warn('[Auth] Email dispatch warning:', e.message);
     }
 
-    const maskedEmail = user.email.replace(/(.{2})(.*)(@.*)/, '$1***$3');
-
     if (emailResult.sent) {
-      res.json({
+      return res.json({
         success: true,
         emailSent: true,
-        message: `Password reset link sent to your registered email (${maskedEmail})! Please check your inbox and spam folder.`
-      });
-    } else {
-      // SMTP not configured or failed: provide clean fallback with the direct link so user is never locked out
-      res.json({
-        success: true,
-        emailSent: false,
-        resetUrl,
-        message: `Password reset link created for ${maskedEmail}. Click the button below to reset your password immediately.`
+        message: 'If an account with a linked email matches that identifier, password reset instructions have been sent.'
       });
     }
+    return res.status(503).json({
+      success: false,
+      emailSent: false,
+      error: 'Password reset email could not be sent (SMTP not configured on server).'
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -297,11 +291,11 @@ router.post('/reset-password', (req, res) => {
     const db = getDb();
     ensureUserColumns(db);
 
-    const { token, new_password } = req.body;
-    if (!token) {
+    const { token, new_password } = req.body || {};
+    if (typeof token !== 'string' || !token.trim()) {
       return res.status(400).json({ error: 'Reset token is required' });
     }
-    if (!new_password || String(new_password).trim().length < 4) {
+    if (typeof new_password !== 'string' || new_password.trim().length < 4) {
       return res.status(400).json({ error: 'New password must be at least 4 characters long' });
     }
 
@@ -314,8 +308,9 @@ router.post('/reset-password', (req, res) => {
       return res.status(400).json({ error: 'This password reset link has expired. Please request a new one.' });
     }
 
-    const newHash = bcrypt.hashSync(String(new_password).trim(), 10);
-    db.prepare('UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expiry = NULL WHERE id = ?').run(newHash, user.id);
+    const newHash = bcrypt.hashSync(new_password.trim(), 10);
+    const nextVersion = (user.token_version ?? 0) + 1;
+    db.prepare('UPDATE users SET password_hash = ?, reset_token = NULL, reset_token_expiry = NULL, token_version = ? WHERE id = ?').run(newHash, nextVersion, user.id);
 
     res.json({
       success: true,

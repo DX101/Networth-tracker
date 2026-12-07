@@ -12,8 +12,9 @@ const DB_PATH = path.join(DB_DIR, 'networth.db');
 
 let _rawDb = null;  // raw sql.js Database — used internally
 let _db = null;     // wrapped db with better-sqlite3-like API
-let inTransaction = false;
+let txDepth = 0;
 let suppressCloudTrigger = 0;
+let writeSeq = 0;
 
 function withSkipCloudSync(fn) {
   suppressCloudTrigger++;
@@ -24,13 +25,42 @@ function withSkipCloudSync(fn) {
   }
 }
 
+function getWriteSeq() {
+  return writeSeq;
+}
+
+function atomicWriteFileSync(targetPath, buffer) {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  const fd = fs.openSync(tmpPath, 'w');
+  try {
+    fs.writeSync(fd, buffer, 0, buffer.length, 0);
+    try { fs.fsyncSync(fd); } catch (_) {}
+  } finally {
+    fs.closeSync(fd);
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmpPath, targetPath);
+      return;
+    } catch (err) {
+      if ((err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EEXIST') && attempt < 4) {
+        const until = Date.now() + 30;
+        while (Date.now() < until) {}
+      } else {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch (_) {}
+        throw err;
+      }
+    }
+  }
+}
+
 /** Called once at startup. Returns a wrapped db ready for synchronous use. */
 async function initDb() {
   if (_db) return _db;
 
   // On boot (especially on cloud hosts with ephemeral storage like Render), restore from Google Drive if needed
   const dbMissingOrEmpty = !fs.existsSync(DB_PATH) || fs.statSync(DB_PATH).size === 0;
-  if (dbMissingOrEmpty || process.env.AUTO_RESTORE_ON_BOOT === 'true') {
+  if (dbMissingOrEmpty || (process.env.AUTO_RESTORE_ON_BOOT === 'true' && !hasPendingSync())) {
     try {
       await restoreFromGoogleDrive(DB_PATH);
     } catch (e) {
@@ -54,7 +84,9 @@ async function initDb() {
       if (pulled) {
         await reloadDb();
       }
-    } catch (_) {}
+    } catch (e) {
+      console.warn('[DB] Boot pull check warning:', e.message);
+    }
   }
 
   return _db;
@@ -69,7 +101,7 @@ async function reloadDb() {
     _rawDb = new SQL.Database();
   }
   _db = wrapDb();
-  initSchema(_db);
+  withSkipCloudSync(() => initSchema(_db));
   console.log('[DB] Database reloaded into memory successfully from disk.');
   return _db;
 }
@@ -102,18 +134,19 @@ function hasPendingSync() {
   }
 }
 
-/** Flush in-memory sql.js database to disk synchronously without triggering sync recursion. */
+/** Flush in-memory sql.js database to disk synchronously using atomic write+rename. */
 function flushDbToDisk() {
   if (!_rawDb) return false;
   const data = _rawDb.export();
-  fs.writeFileSync(DB_PATH, Buffer.from(data));
+  atomicWriteFileSync(DB_PATH, Buffer.from(data));
   return true;
 }
 
 function saveDb() {
-  if (!_rawDb || inTransaction) return;
+  if (!_rawDb || txDepth > 0) return;
   flushDbToDisk();
   if (suppressCloudTrigger > 0) return;
+  writeSeq++;
   markPendingSync();
   scheduleGoogleDriveSync(DB_PATH);
 }
@@ -123,19 +156,24 @@ function saveDb() {
 
 function queryAll(sql, params = []) {
   const stmt = _rawDb.prepare(sql);
-  if (params.length > 0) stmt.bind(params);
-  const results = [];
-  while (stmt.step()) results.push(stmt.getAsObject());
-  stmt.free();
-  return results;
+  try {
+    if (params.length > 0) stmt.bind(params);
+    const results = [];
+    while (stmt.step()) results.push(stmt.getAsObject());
+    return results;
+  } finally {
+    stmt.free();
+  }
 }
 
 function queryOne(sql, params = []) {
   const stmt = _rawDb.prepare(sql);
-  if (params.length > 0) stmt.bind(params);
-  const result = stmt.step() ? stmt.getAsObject() : undefined;
-  stmt.free();
-  return result;
+  try {
+    if (params.length > 0) stmt.bind(params);
+    return stmt.step() ? stmt.getAsObject() : undefined;
+  } finally {
+    stmt.free();
+  }
 }
 
 function prepareAndRun(sql, params = []) {
@@ -164,17 +202,38 @@ function wrapDb() {
   db.exec = (sql) => execRaw(sql);
   db.transaction = function (fn) {
     return function (...args) {
-      _rawDb.exec('BEGIN TRANSACTION;');
-      inTransaction = true;
+      const depth = txDepth;
+      const savepoint = `sp_${depth}`;
+      if (depth === 0) {
+        _rawDb.exec('BEGIN TRANSACTION;');
+      } else {
+        _rawDb.exec(`SAVEPOINT ${savepoint};`);
+      }
+      txDepth++;
       try {
         const result = fn(...args);
-        inTransaction = false;
-        _rawDb.exec('COMMIT;');
-        saveDb();
+        if (result && typeof result.then === 'function') {
+          throw new Error('Async callbacks are not supported inside db.transaction');
+        }
+        txDepth--;
+        if (depth === 0) {
+          _rawDb.exec('COMMIT;');
+          saveDb();
+        } else {
+          _rawDb.exec(`RELEASE SAVEPOINT ${savepoint};`);
+        }
         return result;
       } catch (err) {
-        inTransaction = false;
-        try { _rawDb.exec('ROLLBACK;'); saveDb(); } catch (rollbackErr) { console.error('Rollback failed:', rollbackErr.message); }
+        txDepth = Math.max(0, txDepth - 1);
+        try {
+          if (depth === 0) {
+            _rawDb.exec('ROLLBACK;');
+          } else {
+            _rawDb.exec(`ROLLBACK TO SAVEPOINT ${savepoint}; RELEASE SAVEPOINT ${savepoint};`);
+          }
+        } catch (rollbackErr) {
+          console.error('Rollback failed:', rollbackErr.message);
+        }
         throw err;
       }
     };
@@ -413,10 +472,9 @@ function ensureUserColumns(db) {
     if (!cols.includes('reset_token_expiry')) {
       db.exec("ALTER TABLE users ADD COLUMN reset_token_expiry TEXT DEFAULT NULL");
     }
-    // Set Dipayan's email if not set
-    try {
-      db.prepare("UPDATE users SET email = 'dipayandatta007@gmail.com' WHERE LOWER(username) = 'dipayan' AND (email IS NULL OR email = '')").run();
-    } catch (_) {}
+    if (!cols.includes('token_version')) {
+      db.exec("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0");
+    }
   } catch (e) {
     console.warn('[DB] ensureUserColumns note:', e.message);
   }
@@ -424,7 +482,7 @@ function ensureUserColumns(db) {
 
 function ensureMultiUserSchema(db) {
   // Determine default user ID for migrating legacy data
-  let defaultUserId = 1;
+  let defaultUserId = null;
   try {
     const primaryUser = db.prepare("SELECT id FROM users WHERE username = 'DX101'").get()
       || db.prepare("SELECT id FROM users ORDER BY id ASC LIMIT 1").get();
@@ -458,14 +516,15 @@ function ensureMultiUserSchema(db) {
       `);
 
       for (const row of rows) {
+        const targetUid = row.user_id || defaultUserId || null;
         db.prepare(`
-          INSERT INTO settings_clean (
+          INSERT OR IGNORE INTO settings_clean (
             user_id, currency, currency_symbol, date_format, app_name, theme,
             dashboard_layout, exchange_rates, gdrive_client_id, gdrive_client_secret,
             gdrive_refresh_token, dropbox_client_id, dropbox_client_secret, dropbox_refresh_token
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
-          row.user_id || defaultUserId,
+          targetUid,
           row.currency || 'INR',
           row.currency_symbol || '₹',
           row.date_format || 'DD/MM/YYYY',
@@ -492,7 +551,7 @@ function ensureMultiUserSchema(db) {
     console.warn('Settings table migration note:', err.message);
   }
 
-  // 2. Ensure user_id column on all tables and backfill legacy rows
+  // 2. Ensure user_id column on all tables and backfill legacy rows only if users exist
   const tables = [
     'assets', 'liabilities', 'cashflow', 'investments', 'snapshots',
     'budgets', 'budget_expenses', 'goals', 'goal_contributions',
@@ -504,7 +563,7 @@ function ensureMultiUserSchema(db) {
       const columns = db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name);
       if (!columns.includes('user_id')) {
         db.exec(`ALTER TABLE ${table} ADD COLUMN user_id INTEGER DEFAULT NULL`);
-        if (table !== 'categories') {
+        if (table !== 'categories' && defaultUserId !== null) {
           db.prepare(`UPDATE ${table} SET user_id = ? WHERE user_id IS NULL`).run(defaultUserId);
         }
       }
@@ -590,6 +649,12 @@ function ensureCashflowColumns(db) {
   const sql = tableInfo?.sql || '';
 
   if (!sql.includes("'transfer'") || !sql.includes('account_id') || !sql.includes('to_account_id') || !sql.includes('adjust_balance')) {
+    const oldCols = db.prepare('PRAGMA table_info(cashflow)').all().map(c => c.name);
+    const hasAccountId = oldCols.includes('account_id');
+    const hasToAccountId = oldCols.includes('to_account_id');
+    const hasAdjust = oldCols.includes('adjust_balance');
+    const hasUserId = oldCols.includes('user_id');
+
     db.exec(`
       CREATE TABLE IF NOT EXISTS cashflow_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -604,25 +669,20 @@ function ensureCashflowColumns(db) {
         to_account_id INTEGER DEFAULT NULL,
         adjust_balance INTEGER DEFAULT 1,
         created_at TEXT DEFAULT (datetime('now')),
-        updated_at TEXT DEFAULT (datetime('now'))
+        updated_at TEXT DEFAULT (datetime('now'))${hasUserId ? ',\n        user_id INTEGER DEFAULT NULL' : ''}
       );
     `);
-
-    const oldCols = db.prepare('PRAGMA table_info(cashflow)').all().map(c => c.name);
-    const hasAccountId = oldCols.includes('account_id');
-    const hasToAccountId = oldCols.includes('to_account_id');
-    const hasAdjust = oldCols.includes('adjust_balance');
 
     const selectCols = `
       id, type, amount, category, date, description, is_recurring, frequency,
       ${hasAccountId ? 'account_id' : 'NULL AS account_id'},
       ${hasToAccountId ? 'to_account_id' : 'NULL AS to_account_id'},
       ${hasAdjust ? 'adjust_balance' : '1 AS adjust_balance'},
-      created_at, updated_at
+      created_at, updated_at${hasUserId ? ', user_id' : ''}
     `;
 
     db.exec(`
-      INSERT INTO cashflow_new (id, type, amount, category, date, description, is_recurring, frequency, account_id, to_account_id, adjust_balance, created_at, updated_at)
+      INSERT INTO cashflow_new (id, type, amount, category, date, description, is_recurring, frequency, account_id, to_account_id, adjust_balance, created_at, updated_at${hasUserId ? ', user_id' : ''})
       SELECT ${selectCols} FROM cashflow;
       DROP TABLE cashflow;
       ALTER TABLE cashflow_new RENAME TO cashflow;
@@ -633,15 +693,17 @@ function ensureCashflowColumns(db) {
 function ensureCategoriesColumns(db) {
   const catTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='categories'").get();
   if (catTable && catTable.sql && !catTable.sql.includes("'transfer'")) {
+    const oldCols = db.prepare('PRAGMA table_info(categories)').all().map(c => c.name);
+    const hasUserId = oldCols.includes('user_id');
     db.exec(`
       CREATE TABLE categories_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
         type TEXT NOT NULL CHECK(type IN ('asset','liability','income','expense','investment','transfer')),
-        created_at TEXT DEFAULT (datetime('now'))
+        created_at TEXT DEFAULT (datetime('now'))${hasUserId ? ',\n        user_id INTEGER DEFAULT NULL' : ''}
       );
-      INSERT INTO categories_new (id, name, type, created_at)
-      SELECT id, name, type, created_at FROM categories;
+      INSERT INTO categories_new (id, name, type, created_at${hasUserId ? ', user_id' : ''})
+      SELECT id, name, type, created_at${hasUserId ? ', user_id' : ''} FROM categories;
       DROP TABLE categories;
       ALTER TABLE categories_new RENAME TO categories;
     `);
@@ -679,8 +741,14 @@ function ensureCategoriesColumns(db) {
   ensureCat('Fixed Deposit (FD)', 'investment');
   ensureCat('Recurring Deposit (RD)', 'investment');
   ensureCat('Bonds', 'investment');
-  db.prepare("DELETE FROM categories WHERE name = 'FD/RD' AND type = 'investment'").run();
-  db.prepare("UPDATE investments SET category = 'Fixed Deposit (FD)' WHERE category = 'FD/RD'").run();
+  const legacyFdrdCat = db.prepare("SELECT id FROM categories WHERE name = 'FD/RD' AND type = 'investment' LIMIT 1").get();
+  if (legacyFdrdCat) {
+    db.prepare("DELETE FROM categories WHERE name = 'FD/RD' AND type = 'investment'").run();
+  }
+  const legacyFdrdInv = db.prepare("SELECT id FROM investments WHERE category = 'FD/RD' LIMIT 1").get();
+  if (legacyFdrdInv) {
+    db.prepare("UPDATE investments SET category = 'Fixed Deposit (FD)' WHERE category = 'FD/RD'").run();
+  }
 }
 
 function ensureInsuranceTable(db) {
@@ -795,6 +863,8 @@ module.exports = {
   reloadDb,
   getDb,
   flushDbToDisk,
+  atomicWriteFileSync,
+  getWriteSeq,
   withSkipCloudSync,
   markPendingSync,
   clearPendingSync,

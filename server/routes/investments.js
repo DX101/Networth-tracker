@@ -1,6 +1,8 @@
 const express = require('express');
 const router = express.Router();
 const { getDb, ensureInvestmentColumns, withSkipCloudSync } = require('../db');
+const { requireUserId } = require('../middleware/auth');
+const { getUserSettingsAndRates, convertCurrency, getOwnedAsset, parseFiniteNumber } = require('../utils/finance');
 const { takeSnapshot } = require('./snapshots');
 
 function isFd(category) {
@@ -72,11 +74,11 @@ async function pMap(items, mapper, concurrency = 6) {
   return results;
 }
 
-async function resolveLivePrice(inv, usdRate = 94.0) {
+async function resolveLivePrice(inv, rates = {}, baseCur = 'INR') {
   const isMf = inv.category && inv.category.toLowerCase().includes('mutual');
   const rawTicker = (inv.ticker || '').trim();
   const assetName = (inv.asset_name || '').trim();
-  const targetCur = (inv.currency || 'INR').toUpperCase();
+  const targetCur = (inv.currency || baseCur || 'INR').toUpperCase();
 
   // 1. Check Indian Mutual Funds (MFAPI / AMFI)
   if (isMf || /^\d{5,7}$/.test(rawTicker)) {
@@ -114,9 +116,12 @@ async function resolveLivePrice(inv, usdRate = 94.0) {
           const mfData = await mfRes.json();
           const nav = Number(mfData?.data?.[0]?.nav);
           if (!isNaN(nav) && nav > 0) {
+            const convertedNav = targetCur !== 'INR'
+              ? Number(convertCurrency(nav, 'INR', targetCur, rates, baseCur).toFixed(4))
+              : nav;
             return {
-              price: nav,
-              currency: 'INR',
+              price: convertedNav,
+              currency: targetCur,
               source: 'MFAPI',
               resolvedTicker: String(schemeCode),
               name: mfData?.meta?.scheme_name || assetName
@@ -145,11 +150,9 @@ async function resolveLivePrice(inv, usdRate = 94.0) {
       const quoteCurrency = (meta?.currency || targetCur).toUpperCase();
 
       if (rawPrice !== undefined && rawPrice !== null) {
-        let finalPrice = rawPrice;
-        if (targetCur === 'INR' && quoteCurrency === 'USD') {
-          finalPrice = Number((rawPrice * usdRate).toFixed(2));
-        } else if (targetCur === 'USD' && quoteCurrency === 'INR') {
-          finalPrice = Number((rawPrice / usdRate).toFixed(4));
+        let finalPrice = Number(rawPrice);
+        if (quoteCurrency !== targetCur) {
+          finalPrice = Number(convertCurrency(rawPrice, quoteCurrency, targetCur, rates, baseCur).toFixed(4));
         }
 
         return {
@@ -172,11 +175,11 @@ async function resolveLivePrice(inv, usdRate = 94.0) {
 // GET all investments
 router.get('/', (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureInvestmentColumns(db);
-    const userId = req.user?.id || 1;
     const items = db.prepare('SELECT * FROM investments WHERE user_id = ? ORDER BY buy_date DESC').all(userId);
-    // Calculate computed fields
     const enriched = items.map(item => ({
       ...item,
       invested_amount: item.buy_price * item.quantity,
@@ -193,25 +196,23 @@ router.get('/', (req, res) => {
 // GET single quote
 router.get('/quote', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
-    const userId = req.user?.id || 1;
     const { ticker, name, category, currency } = req.query;
 
     if (!ticker && !name) {
       return res.status(400).json({ error: 'Ticker or Name is required' });
     }
 
-    const settings = db.prepare('SELECT * FROM settings WHERE user_id = ?').get(userId) || {};
-    let rates = {};
-    try { rates = JSON.parse(settings.exchange_rates || '{}'); } catch(e) {}
-    const usdRate = Number(rates.USD) || 94.0;
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
 
     const result = await resolveLivePrice({
       ticker: ticker || '',
       asset_name: name || '',
       category: category || '',
-      currency: currency || settings.currency || 'INR'
-    }, usdRate);
+      currency: currency || baseCur
+    }, rates, baseCur);
 
     if (result && result.price !== undefined && result.price !== null) {
       res.json({
@@ -232,9 +233,10 @@ router.get('/quote', async (req, res) => {
 // GET single
 router.get('/:id', (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureInvestmentColumns(db);
-    const userId = req.user?.id || 1;
     const item = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!item) return res.status(404).json({ error: 'Investment not found' });
     res.json({
@@ -252,9 +254,10 @@ router.get('/:id', (req, res) => {
 // POST create
 router.post('/', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureInvestmentColumns(db);
-    const userId = req.user?.id || 1;
     const {
       asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes,
       is_sip, sip_monthly, interest_rate, maturity_date, currency, ticker,
@@ -262,36 +265,54 @@ router.post('/', async (req, res) => {
       source_account_id, source_account_name, deduct_from_source, last_interest_date
     } = req.body;
 
-    if (!asset_name || !category) return res.status(400).json({ error: 'Name and Category required' });
+    const cleanName = typeof asset_name === 'string' ? asset_name.trim() : '';
+    const cleanCategory = typeof category === 'string' ? category.trim() : '';
+    if (!cleanName || !cleanCategory) return res.status(400).json({ error: 'Name and Category required' });
 
-    const isFd = isFdorRd(category);
-    const finalQty = isFd ? 1 : (Number(quantity) || 1);
-    const finalTicker = isFd ? '' : (ticker || '');
-    const finalCurPrice = (current_price !== undefined && current_price !== null && current_price !== '')
-      ? Number(current_price)
-      : (isFd ? Number(buy_price || 0) : 0);
+    const isFd = isFdorRd(cleanCategory);
+    const parsedBuyPrice = parseFiniteNumber(buy_price === undefined || buy_price === '' || buy_price === null ? 0 : buy_price);
+    const parsedQty = isFd ? 1 : parseFiniteNumber(quantity === undefined || quantity === '' || quantity === null ? 1 : quantity);
+    const parsedCurPrice = (current_price !== undefined && current_price !== null && current_price !== '')
+      ? parseFiniteNumber(current_price)
+      : (isFd ? parsedBuyPrice : 0);
+    const parsedSip = parseFiniteNumber(sip_monthly === undefined || sip_monthly === '' || sip_monthly === null ? 0 : sip_monthly);
+    const parsedInterest = parseFiniteNumber(interest_rate === undefined || interest_rate === '' || interest_rate === null ? 0 : interest_rate);
+
+    if (Number.isNaN(parsedBuyPrice) || parsedBuyPrice < 0 || Number.isNaN(parsedCurPrice) || parsedCurPrice < 0 || Number.isNaN(parsedSip) || parsedSip < 0 || Number.isNaN(parsedInterest) || parsedInterest < 0) {
+      return res.status(400).json({ error: 'Prices, SIP, and interest rate must be non-negative numbers' });
+    }
+    if (!isFd && (Number.isNaN(parsedQty) || parsedQty <= 0)) {
+      return res.status(400).json({ error: 'Quantity must be greater than 0' });
+    }
+
+    const finalQty = parsedQty;
+    const finalTicker = isFd ? '' : (ticker ? String(ticker).trim() : '');
+    const finalCurPrice = parsedCurPrice;
     const finalPayout = payout_frequency || (isFd ? 'Payment on Maturity' : '');
 
-    // Resolve source and receiving account names
-    const srcId = source_account_id ? Number(source_account_id) : null;
-    let finalSourceName = source_account_name || '';
-    if (srcId && !finalSourceName) {
-      const srcAcc = db.prepare('SELECT name FROM assets WHERE id = ? AND user_id = ?').get(srcId, userId);
-      if (srcAcc) finalSourceName = srcAcc.name;
+    let srcAcc = null;
+    if (source_account_id !== undefined && source_account_id !== null && source_account_id !== '') {
+      srcAcc = getOwnedAsset(db, source_account_id, userId);
+      if (!srcAcc) return res.status(404).json({ error: 'Selected source account not found' });
     }
+    const finalSourceName = srcAcc ? (source_account_name || srcAcc.name) : (source_account_name || '');
 
-    const recId = receiving_account_id ? Number(receiving_account_id) : null;
-    let finalReceivingName = receiving_account_name || '';
-    if (recId && !finalReceivingName) {
-      const recAcc = db.prepare('SELECT name FROM assets WHERE id = ? AND user_id = ?').get(recId, userId);
-      if (recAcc) finalReceivingName = recAcc.name;
+    let recAcc = null;
+    if (receiving_account_id !== undefined && receiving_account_id !== null && receiving_account_id !== '') {
+      recAcc = getOwnedAsset(db, receiving_account_id, userId);
+      if (!recAcc) return res.status(404).json({ error: 'Selected receiving account not found' });
     }
+    const finalReceivingName = recAcc ? (receiving_account_name || recAcc.name) : (receiving_account_name || '');
 
-    const txDate = buy_date || new Date().toISOString().split('T')[0];
-    const totalCost = isFd
-      ? Number(buy_price || 0)
-      : (req.body.total_cost_override ? Number(req.body.total_cost_override) : (Number(buy_price || 0) * finalQty));
-    const shouldDeduct = Boolean(deduct_from_source && srcId && totalCost > 0);
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
+    const invCur = currency || baseCur;
+    const txDate = buy_date && /^\d{4}-\d{2}-\d{2}/.test(String(buy_date)) ? String(buy_date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const overrideCost = req.body.total_cost_override !== undefined ? parseFiniteNumber(req.body.total_cost_override) : null;
+    if (Number.isNaN(overrideCost) || (overrideCost !== null && overrideCost < 0)) {
+      return res.status(400).json({ error: 'Invalid total_cost_override' });
+    }
+    const nativeCost = isFd ? parsedBuyPrice : (overrideCost !== null ? overrideCost : (parsedBuyPrice * finalQty));
+    const shouldDeduct = Boolean(deduct_from_source && srcAcc && nativeCost > 0);
 
     let insertedId;
     db.transaction(() => {
@@ -304,26 +325,27 @@ router.post('/', async (req, res) => {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const result = stmt.run(
-        asset_name, category, buy_price || 0, finalCurPrice, finalQty,
-        txDate, platform || '', notes || '',
-        is_sip ? 1 : 0, sip_monthly || 0, interest_rate || 0, maturity_date || null, currency || null, finalTicker,
-        tenure || '', finalPayout, recId, finalReceivingName,
-        srcId, finalSourceName, last_interest_date || null,
+        cleanName, cleanCategory, parsedBuyPrice, finalCurPrice, finalQty,
+        txDate, platform ? String(platform) : '', notes ? String(notes) : '',
+        is_sip ? 1 : 0, parsedSip, parsedInterest, maturity_date || null, currency || null, finalTicker,
+        tenure ? String(tenure) : '', finalPayout, recAcc ? recAcc.id : null, finalReceivingName,
+        srcAcc ? srcAcc.id : null, finalSourceName, last_interest_date || null,
         userId
       );
       insertedId = result.lastInsertRowid;
 
-      // If requested, deduct totalCost from source account and record Cashflow expense
       if (shouldDeduct) {
+        const deductAmt = convertCurrency(nativeCost, invCur, srcAcc.currency || baseCur, rates, baseCur);
+        const cashflowAmt = Math.round(convertCurrency(nativeCost, invCur, baseCur, rates, baseCur) * 100) / 100;
         db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-          .run(totalCost, srcId, userId);
+          .run(deductAmt, srcAcc.id, userId);
 
-        const cfDesc = `Investment: Bought ${asset_name} (${category}${finalQty > 1 ? ` x ${finalQty}` : ''})${platform ? ` via ${platform}` : ''}`;
+        const cfDesc = `Investment: Bought ${cleanName} (${cleanCategory}${finalQty > 1 ? ` x ${finalQty}` : ''})${platform ? ` via ${platform}` : ''}`;
         db.prepare(`
           INSERT INTO cashflow (
             type, amount, category, date, description, account_id, adjust_balance, user_id
           ) VALUES ('expense', ?, 'Investment Deposit', ?, ?, ?, 1, ?)
-        `).run(totalCost, txDate, cfDesc, srcId, userId);
+        `).run(cashflowAmt, txDate, cfDesc, srcAcc.id, userId);
       }
     })();
 
@@ -338,9 +360,10 @@ router.post('/', async (req, res) => {
 // PUT update
 router.put('/:id', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureInvestmentColumns(db);
-    const userId = req.user?.id || 1;
     const {
       asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes,
       is_sip, sip_monthly, interest_rate, maturity_date, currency, ticker,
@@ -351,28 +374,55 @@ router.put('/:id', async (req, res) => {
     const existing = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!existing) return res.status(404).json({ error: 'Not found' });
 
-    const isFd = isFdorRd(category ?? existing.category);
-    const finalQty = isFd ? 1 : (quantity ?? existing.quantity ?? 1);
-    const finalTicker = isFd ? '' : (ticker ?? existing.ticker ?? '');
-    const finalCurPrice = current_price ?? existing.current_price;
+    const nextName = asset_name !== undefined ? (typeof asset_name === 'string' ? asset_name.trim() : '') : existing.asset_name;
+    const nextCategory = category !== undefined ? (typeof category === 'string' ? category.trim() : '') : existing.category;
+    if (!nextName || !nextCategory) return res.status(400).json({ error: 'Name and Category cannot be empty' });
 
-    const srcId = source_account_id !== undefined ? (source_account_id ? Number(source_account_id) : null) : existing.source_account_id;
+    const isFd = isFdorRd(nextCategory);
+    const nextBuyPrice = buy_price !== undefined ? parseFiniteNumber(buy_price) : existing.buy_price;
+    const nextCurPrice = current_price !== undefined ? parseFiniteNumber(current_price) : existing.current_price;
+    const nextQty = isFd ? 1 : (quantity !== undefined ? parseFiniteNumber(quantity) : existing.quantity);
+    const nextSip = sip_monthly !== undefined ? parseFiniteNumber(sip_monthly) : existing.sip_monthly;
+    const nextInterest = interest_rate !== undefined ? parseFiniteNumber(interest_rate) : existing.interest_rate;
+
+    if (nextBuyPrice === null || Number.isNaN(nextBuyPrice) || nextBuyPrice < 0 || nextCurPrice === null || Number.isNaN(nextCurPrice) || nextCurPrice < 0 || (nextSip !== null && (Number.isNaN(nextSip) || nextSip < 0)) || (nextInterest !== null && (Number.isNaN(nextInterest) || nextInterest < 0))) {
+      return res.status(400).json({ error: 'Prices, SIP, and interest rate must be non-negative numbers' });
+    }
+    if (!isFd && (nextQty === null || Number.isNaN(nextQty) || nextQty <= 0)) {
+      return res.status(400).json({ error: 'Quantity must be greater than 0' });
+    }
+
+    const finalTicker = isFd ? '' : (ticker !== undefined ? String(ticker ?? '').trim() : (existing.ticker ?? ''));
+
+    let srcId = existing.source_account_id;
     let finalSourceName = source_account_name ?? existing.source_account_name ?? '';
-    if (srcId && !finalSourceName) {
-      const srcAcc = db.prepare('SELECT name FROM assets WHERE id = ? AND user_id = ?').get(srcId, userId);
-      if (srcAcc) finalSourceName = srcAcc.name;
-    } else if (!srcId) {
-      finalSourceName = '';
+    if (source_account_id !== undefined) {
+      if (source_account_id === null || source_account_id === '') {
+        srcId = null;
+        finalSourceName = '';
+      } else {
+        const srcAcc = getOwnedAsset(db, source_account_id, userId);
+        if (!srcAcc) return res.status(404).json({ error: 'Selected source account not found' });
+        srcId = srcAcc.id;
+        if (!source_account_name) finalSourceName = srcAcc.name;
+      }
     }
 
-    const recId = receiving_account_id !== undefined ? (receiving_account_id ? Number(receiving_account_id) : null) : existing.receiving_account_id;
+    let recId = existing.receiving_account_id;
     let finalReceivingName = receiving_account_name ?? existing.receiving_account_name ?? '';
-    if (recId && !finalReceivingName) {
-      const recAcc = db.prepare('SELECT name FROM assets WHERE id = ? AND user_id = ?').get(recId, userId);
-      if (recAcc) finalReceivingName = recAcc.name;
-    } else if (!recId) {
-      finalReceivingName = '';
+    if (receiving_account_id !== undefined) {
+      if (receiving_account_id === null || receiving_account_id === '') {
+        recId = null;
+        finalReceivingName = '';
+      } else {
+        const recAcc = getOwnedAsset(db, receiving_account_id, userId);
+        if (!recAcc) return res.status(404).json({ error: 'Selected receiving account not found' });
+        recId = recAcc.id;
+        if (!receiving_account_name) finalReceivingName = recAcc.name;
+      }
     }
+
+    const nextCurrency = currency !== undefined ? (currency || null) : existing.currency;
 
     const stmt = db.prepare(`
       UPDATE investments SET 
@@ -383,39 +433,39 @@ router.put('/:id', async (req, res) => {
        WHERE id = ? AND user_id = ?
     `);
     stmt.run(
-      asset_name ?? existing.asset_name,
-      category ?? existing.category,
-      buy_price ?? existing.buy_price,
-      finalCurPrice,
-      finalQty,
+      nextName,
+      nextCategory,
+      nextBuyPrice,
+      nextCurPrice,
+      nextQty,
       buy_date ?? existing.buy_date,
-      platform ?? existing.platform,
-      notes ?? existing.notes,
+      platform !== undefined ? String(platform ?? '') : existing.platform,
+      notes !== undefined ? String(notes ?? '') : existing.notes,
       is_sip !== undefined ? (is_sip ? 1 : 0) : existing.is_sip,
-      sip_monthly ?? existing.sip_monthly,
-      interest_rate ?? existing.interest_rate,
-      maturity_date ?? existing.maturity_date,
-      currency ?? existing.currency,
+      nextSip ?? 0,
+      nextInterest ?? 0,
+      maturity_date !== undefined ? (maturity_date || null) : existing.maturity_date,
+      nextCurrency,
       finalTicker,
-      tenure ?? existing.tenure ?? '',
+      tenure !== undefined ? String(tenure ?? '') : (existing.tenure ?? ''),
       payout_frequency ?? existing.payout_frequency ?? 'Payment on Maturity',
       recId,
       finalReceivingName,
       srcId,
       finalSourceName,
-      last_interest_date ?? existing.last_interest_date ?? null,
+      last_interest_date !== undefined ? (last_interest_date || null) : (existing.last_interest_date ?? null),
       req.params.id,
       userId
     );
 
-    // Sync current_price and ticker to all lots of the same asset_name for this user!
-    if (current_price !== undefined && current_price !== existing.current_price) {
-       const syncStmt = db.prepare("UPDATE investments SET current_price=?, updated_at=datetime('now') WHERE asset_name=? AND user_id=?");
-       syncStmt.run(current_price, asset_name ?? existing.asset_name, userId);
+    // Sync current_price and ticker only across lots matching asset_name AND currency for this user
+    if (current_price !== undefined && nextCurPrice !== existing.current_price) {
+      db.prepare("UPDATE investments SET current_price=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
+        .run(nextCurPrice, nextName, nextCurrency || '', userId);
     }
-    if (ticker !== undefined && ticker !== existing.ticker && !isFd) {
-       const syncStmt = db.prepare("UPDATE investments SET ticker=?, updated_at=datetime('now') WHERE asset_name=? AND user_id=?");
-       syncStmt.run(ticker, asset_name ?? existing.asset_name, userId);
+    if (ticker !== undefined && finalTicker !== existing.ticker && !isFd) {
+      db.prepare("UPDATE investments SET ticker=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
+        .run(finalTicker, nextName, nextCurrency || '', userId);
     }
 
     await takeSnapshot(userId);
@@ -429,17 +479,17 @@ router.put('/:id', async (req, res) => {
 // POST record interest payout for FD/RD/Bonds
 router.post('/:id/record-interest', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureInvestmentColumns(db);
-    const userId = req.user?.id || 1;
     const item = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!item) return res.status(404).json({ error: 'Investment not found' });
 
-    let { amount, date, account_id, description, adjust_balance } = req.body;
+    const { amount, date, account_id, description, adjust_balance } = req.body;
 
-    // Auto-calculate if amount not provided or <= 0
-    let amt = Number(amount);
-    if (isNaN(amt) || amt <= 0) {
+    let amt = amount !== undefined && amount !== null && amount !== '' ? parseFiniteNumber(amount) : NaN;
+    if (Number.isNaN(amt) || amt <= 0) {
       const units = Number(item.quantity || 1);
       const isBondCat = String(item.category || '').toLowerCase().includes('bond');
       const principal = isBondCat ? Number(item.buy_price || 0) * units : Number(item.buy_price || 0);
@@ -456,38 +506,40 @@ router.post('/:id/record-interest', async (req, res) => {
       }
     }
 
-    if (amt <= 0) {
+    if (!Number.isFinite(amt) || amt <= 0) {
       return res.status(400).json({ error: 'Interest amount must be greater than 0' });
     }
 
-    const txDate = date || new Date().toISOString().split('T')[0];
-    const targetAccountId = account_id || item.receiving_account_id;
-    const shouldAdjust = adjust_balance !== false && adjust_balance !== 0 && adjust_balance !== '0';
-
-    let accountName = '';
+    const txDate = date && /^\d{4}-\d{2}-\d{2}/.test(String(date)) ? String(date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const targetAccountId = account_id !== undefined && account_id !== null && account_id !== '' ? account_id : item.receiving_account_id;
+    let recAcc = null;
     if (targetAccountId) {
-      const acc = db.prepare('SELECT name FROM assets WHERE id = ? AND user_id = ?').get(targetAccountId, userId);
-      if (acc) accountName = acc.name;
+      recAcc = getOwnedAsset(db, targetAccountId, userId);
+      if (!recAcc && account_id) return res.status(404).json({ error: 'Selected receiving account not found' });
     }
+    const shouldAdjust = adjust_balance !== false && adjust_balance !== 0 && adjust_balance !== '0';
+    const accountName = recAcc ? recAcc.name : '';
 
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
+    const invCur = item.currency || baseCur;
+    const cashflowAmt = Math.round(convertCurrency(amt, invCur, baseCur, rates, baseCur) * 100) / 100;
     const txDesc = description || `Interest payout from ${item.asset_name} (${item.payout_frequency || 'Monthly/Quarterly'})`;
 
     const txResult = db.transaction(() => {
-      // 1. Credit target account if requested and target exists
-      if (targetAccountId && shouldAdjust) {
+      let didAdjustAccount = 0;
+      if (recAcc && shouldAdjust) {
+        const creditAmt = convertCurrency(amt, invCur, recAcc.currency || baseCur, rates, baseCur);
         db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-          .run(amt, targetAccountId, userId);
+          .run(creditAmt, recAcc.id, userId);
+        didAdjustAccount = 1;
       }
 
-      // 2. Insert into cashflow
-      const cfStmt = db.prepare(`
+      const cfResult = db.prepare(`
         INSERT INTO cashflow (
           type, amount, category, date, description, is_recurring, frequency, account_id, adjust_balance, user_id
         ) VALUES ('income', ?, 'Interest Income', ?, ?, 0, NULL, ?, ?, ?)
-      `);
-      const cfResult = cfStmt.run(amt, txDate, txDesc, targetAccountId || null, shouldAdjust ? 1 : 0, userId);
+      `).run(cashflowAmt, txDate, txDesc, recAcc ? recAcc.id : null, didAdjustAccount, userId);
 
-      // 3. Update investment last_interest_date and receiving_account
       db.prepare(`
         UPDATE investments SET 
           last_interest_date = ?, 
@@ -495,7 +547,7 @@ router.post('/:id/record-interest', async (req, res) => {
           receiving_account_name = CASE WHEN ? != '' THEN ? ELSE receiving_account_name END,
           updated_at = datetime('now') 
         WHERE id = ? AND user_id = ?
-      `).run(txDate, targetAccountId || null, accountName, accountName, item.id, userId);
+      `).run(txDate, recAcc ? recAcc.id : null, accountName, accountName, item.id, userId);
 
       return { cashflow_id: cfResult.lastInsertRowid };
     })();
@@ -504,10 +556,10 @@ router.post('/:id/record-interest', async (req, res) => {
 
     res.json({
       success: true,
-      message: `Recorded interest of ₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2 })} successfully${accountName ? ' into ' + accountName : ''}!`,
+      message: `Recorded interest of ${amt.toFixed(2)} ${invCur} successfully${accountName ? ' into ' + accountName : ''}!`,
       amount: amt,
       date: txDate,
-      account_id: targetAccountId,
+      account_id: recAcc ? recAcc.id : null,
       account_name: accountName,
       last_interest_date: txDate,
       cashflow_id: txResult.cashflow_id
@@ -520,45 +572,49 @@ router.post('/:id/record-interest', async (req, res) => {
 // POST record dividend or distribution for stocks, mutual funds, crypto, real estate, etc.
 router.post('/:id/record-dividend', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureInvestmentColumns(db);
-    const userId = req.user?.id || 1;
     const item = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!item) return res.status(404).json({ error: 'Investment not found' });
 
-    let { amount, date, account_id, description, adjust_balance } = req.body;
-    let amt = Number(amount);
-    if (isNaN(amt) || amt <= 0) {
+    const { amount, date, account_id, description, adjust_balance } = req.body;
+    const amt = parseFiniteNumber(amount);
+    if (amt === null || Number.isNaN(amt) || amt <= 0) {
       return res.status(400).json({ error: 'Dividend amount must be greater than 0' });
     }
 
-    const txDate = date || new Date().toISOString().split('T')[0];
-    const targetAccountId = account_id ? Number(account_id) : item.receiving_account_id;
-    const shouldAdjust = adjust_balance !== false && adjust_balance !== 0 && adjust_balance !== '0';
-
-    let accountName = '';
+    const txDate = date && /^\d{4}-\d{2}-\d{2}/.test(String(date)) ? String(date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const targetAccountId = account_id !== undefined && account_id !== null && account_id !== '' ? account_id : item.receiving_account_id;
+    let recAcc = null;
     if (targetAccountId) {
-      const acc = db.prepare('SELECT name FROM assets WHERE id = ? AND user_id = ?').get(targetAccountId, userId);
-      if (acc) accountName = acc.name;
+      recAcc = getOwnedAsset(db, targetAccountId, userId);
+      if (!recAcc && account_id) return res.status(404).json({ error: 'Selected receiving account not found' });
     }
+    const shouldAdjust = adjust_balance !== false && adjust_balance !== 0 && adjust_balance !== '0';
+    const accountName = recAcc ? recAcc.name : '';
 
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
+    const invCur = item.currency || baseCur;
+    const cashflowAmt = Math.round(convertCurrency(amt, invCur, baseCur, rates, baseCur) * 100) / 100;
     const txDesc = description || `Dividend / Distribution from ${item.asset_name} (${item.category})`;
 
     const txResult = db.transaction(() => {
-      // 1. Credit target account if requested and target exists
-      if (targetAccountId && shouldAdjust) {
+      let didAdjustAccount = 0;
+      if (recAcc && shouldAdjust) {
+        const creditAmt = convertCurrency(amt, invCur, recAcc.currency || baseCur, rates, baseCur);
         db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-          .run(amt, targetAccountId, userId);
+          .run(creditAmt, recAcc.id, userId);
+        didAdjustAccount = 1;
       }
 
-      // 2. Insert into cashflow as income
       const cfResult = db.prepare(`
         INSERT INTO cashflow (
           type, amount, category, date, description, is_recurring, frequency, account_id, adjust_balance, user_id
         ) VALUES ('income', ?, 'Dividends', ?, ?, 0, NULL, ?, ?, ?)
-      `).run(amt, txDate, txDesc, targetAccountId || null, shouldAdjust ? 1 : 0, userId);
+      `).run(cashflowAmt, txDate, txDesc, recAcc ? recAcc.id : null, didAdjustAccount, userId);
 
-      // 3. Update investment receiving account and last_interest_date
       db.prepare(`
         UPDATE investments SET 
           last_interest_date = ?, 
@@ -566,7 +622,7 @@ router.post('/:id/record-dividend', async (req, res) => {
           receiving_account_name = CASE WHEN ? != '' THEN ? ELSE receiving_account_name END,
           updated_at = datetime('now') 
         WHERE id = ? AND user_id = ?
-      `).run(txDate, targetAccountId || null, accountName, accountName, item.id, userId);
+      `).run(txDate, recAcc ? recAcc.id : null, accountName, accountName, item.id, userId);
 
       return { cashflow_id: cfResult.lastInsertRowid };
     })();
@@ -575,10 +631,10 @@ router.post('/:id/record-dividend', async (req, res) => {
 
     res.json({
       success: true,
-      message: `Recorded dividend of ₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2 })} successfully${accountName ? ' into ' + accountName : ''}!`,
+      message: `Recorded dividend of ${amt.toFixed(2)} ${invCur} successfully${accountName ? ' into ' + accountName : ''}!`,
       amount: amt,
       date: txDate,
-      account_id: targetAccountId,
+      account_id: recAcc ? recAcc.id : null,
       account_name: accountName,
       cashflow_id: txResult.cashflow_id
     });
@@ -590,56 +646,68 @@ router.post('/:id/record-dividend', async (req, res) => {
 // POST sell or redeem shares/units from an investment lot
 router.post('/:id/sell', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureInvestmentColumns(db);
-    const userId = req.user?.id || 1;
     const item = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!item) return res.status(404).json({ error: 'Investment not found' });
 
-    let { quantity_sold, sale_price, date, account_id, description, adjust_balance } = req.body;
+    const { quantity_sold, sale_price, date, account_id, description, adjust_balance } = req.body;
     const isFd = isFdorRd(item.category);
     const availableQty = isFd ? 1 : Number(item.quantity || 1);
-    const qtyToSell = isFd ? 1 : Number(quantity_sold || availableQty);
+    const qtyToSell = isFd ? 1 : (quantity_sold !== undefined && quantity_sold !== '' && quantity_sold !== null ? parseFiniteNumber(quantity_sold) : availableQty);
 
-    if (qtyToSell <= 0 || qtyToSell > availableQty) {
-      return res.status(400).json({ error: `Quantity to sell must be between 1 and ${availableQty}` });
+    if (qtyToSell === null || Number.isNaN(qtyToSell) || qtyToSell <= 0 || qtyToSell > availableQty + 1e-8) {
+      return res.status(400).json({ error: `Quantity to sell must be between 0 and ${availableQty}` });
     }
 
-    const price = Number(sale_price) || Number(item.current_price) || Number(item.buy_price) || 0;
-    const totalProceeds = isFd ? price : (price * qtyToSell);
-    const txDate = date || new Date().toISOString().split('T')[0];
-    const targetAccountId = account_id ? Number(account_id) : (item.receiving_account_id || item.source_account_id);
-    const shouldAdjust = adjust_balance !== false && adjust_balance !== 0 && adjust_balance !== '0';
+    const rawPrice = sale_price !== undefined && sale_price !== '' && sale_price !== null
+      ? parseFiniteNumber(sale_price)
+      : (Number(item.current_price) || Number(item.buy_price) || 0);
+    if (rawPrice === null || Number.isNaN(rawPrice) || rawPrice < 0) {
+      return res.status(400).json({ error: 'Sale price must be a non-negative number' });
+    }
 
-    let accountName = '';
+    const nativeProceeds = isFd ? rawPrice : (rawPrice * qtyToSell);
+    const txDate = date && /^\d{4}-\d{2}-\d{2}/.test(String(date)) ? String(date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const targetAccountId = account_id !== undefined && account_id !== null && account_id !== ''
+      ? account_id
+      : (item.receiving_account_id || item.source_account_id);
+    let recAcc = null;
     if (targetAccountId) {
-      const acc = db.prepare('SELECT name FROM assets WHERE id = ? AND user_id = ?').get(targetAccountId, userId);
-      if (acc) accountName = acc.name;
+      recAcc = getOwnedAsset(db, targetAccountId, userId);
+      if (!recAcc && account_id) return res.status(404).json({ error: 'Selected receiving account not found' });
     }
+    const shouldAdjust = adjust_balance !== false && adjust_balance !== 0 && adjust_balance !== '0';
+    const accountName = recAcc ? recAcc.name : '';
 
-    const txDesc = description || `Sold ${qtyToSell} ${isFd ? 'deposit' : 'unit(s)'} of ${item.asset_name} @ ₹${price}`;
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
+    const invCur = item.currency || baseCur;
+    const cashflowAmt = Math.round(convertCurrency(nativeProceeds, invCur, baseCur, rates, baseCur) * 100) / 100;
+    const txDesc = description || `Sold ${qtyToSell} ${isFd ? 'deposit' : 'unit(s)'} of ${item.asset_name} @ ${rawPrice} ${invCur}`;
 
     db.transaction(() => {
-      // 1. Credit target account if requested
-      if (targetAccountId && shouldAdjust && totalProceeds > 0) {
+      let didAdjustAccount = 0;
+      if (recAcc && shouldAdjust && nativeProceeds > 0) {
+        const creditAmt = convertCurrency(nativeProceeds, invCur, recAcc.currency || baseCur, rates, baseCur);
         db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-          .run(totalProceeds, targetAccountId, userId);
+          .run(creditAmt, recAcc.id, userId);
+        didAdjustAccount = 1;
       }
 
-      // 2. Insert into cashflow as income
-      if (totalProceeds > 0) {
+      if (cashflowAmt > 0) {
         db.prepare(`
           INSERT INTO cashflow (
             type, amount, category, date, description, is_recurring, frequency, account_id, adjust_balance, user_id
           ) VALUES ('income', ?, 'Investment Redemption', ?, ?, 0, NULL, ?, ?, ?)
-        `).run(totalProceeds, txDate, txDesc, targetAccountId || null, shouldAdjust ? 1 : 0, userId);
+        `).run(cashflowAmt, txDate, txDesc, recAcc ? recAcc.id : null, didAdjustAccount, userId);
       }
 
-      // 3. Update or delete investment lot
-      if (qtyToSell >= availableQty) {
+      if (availableQty - qtyToSell <= 1e-8) {
         db.prepare('DELETE FROM investments WHERE id = ? AND user_id = ?').run(item.id, userId);
       } else {
-        const remainingQty = availableQty - qtyToSell;
+        const remainingQty = Number((availableQty - qtyToSell).toFixed(6));
         db.prepare("UPDATE investments SET quantity = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
           .run(remainingQty, item.id, userId);
       }
@@ -649,10 +717,10 @@ router.post('/:id/sell', async (req, res) => {
 
     res.json({
       success: true,
-      message: `Sold ${qtyToSell} unit(s) of ${item.asset_name} for ₹${totalProceeds.toLocaleString('en-IN', { minimumFractionDigits: 2 })}${accountName ? ' into ' + accountName : ''}!`,
-      totalProceeds,
+      message: `Sold ${qtyToSell} unit(s) of ${item.asset_name} for ${nativeProceeds.toFixed(2)} ${invCur}${accountName ? ' into ' + accountName : ''}!`,
+      totalProceeds: nativeProceeds,
       date: txDate,
-      account_id: targetAccountId,
+      account_id: recAcc ? recAcc.id : null,
       account_name: accountName
     });
   } catch (err) {
@@ -663,15 +731,13 @@ router.post('/:id/sell', async (req, res) => {
 // POST sync prices
 router.post('/sync-prices', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
-    const userId = req.user?.id || 1;
     const rows = db.prepare('SELECT id, asset_name, category, ticker, currency, current_price FROM investments WHERE ticker IS NOT NULL AND ticker != "" AND user_id = ?').all(userId);
     if (rows.length === 0) return res.json({ message: 'No tickers to sync', updated: 0, total: 0 });
 
-    const settings = db.prepare('SELECT * FROM settings WHERE user_id = ?').get(userId) || {};
-    let rates = {};
-    try { rates = JSON.parse(settings.exchange_rates || '{}'); } catch(e) {}
-    const usdRate = Number(rates.USD) || 94.0;
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
 
     let updatedCount = 0;
     const failedList = [];
@@ -679,7 +745,7 @@ router.post('/sync-prices', async (req, res) => {
     // Parallel fetch with concurrency 6
     await pMap(rows, async (inv) => {
       try {
-        const resolved = await resolveLivePrice(inv, usdRate);
+        const resolved = await resolveLivePrice(inv, rates, baseCur);
         if (resolved && resolved.price !== undefined && resolved.price !== null) {
           withSkipCloudSync(() => {
             if (resolved.resolvedTicker && resolved.resolvedTicker !== inv.ticker && !/^\d+$/.test(resolved.resolvedTicker)) {
@@ -718,8 +784,9 @@ router.post('/sync-prices', async (req, res) => {
 // DELETE
 router.delete('/:id', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
-    const userId = req.user?.id || 1;
     const existing = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!existing) return res.status(404).json({ error: 'Investment not found' });
     db.prepare('DELETE FROM investments WHERE id = ? AND user_id = ?').run(req.params.id, userId);

@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { Readable } = require('stream');
 const { google } = require('googleapis');
 const initSqlJs = require('sql.js');
 
@@ -40,14 +41,21 @@ function saveSyncState(dbPath, patch) {
   } catch (_) {}
 }
 
-function getCredentials() {
-  // Prefer DB settings if initialized (so in-app Reconnect updates take effect immediately)
+function getCredentials(preferredUserId = null) {
+  // Prefer DB settings if initialized (scoped strictly to preferredUserId if supplied)
   try {
     const { getDb } = require('./db');
     const db = getDb();
-    const row = db
-      .prepare("SELECT gdrive_client_id, gdrive_client_secret, gdrive_refresh_token FROM settings WHERE gdrive_refresh_token IS NOT NULL AND gdrive_refresh_token != '' ORDER BY id DESC LIMIT 1")
-      .get();
+    let row = null;
+    if (preferredUserId) {
+      row = db
+        .prepare("SELECT gdrive_client_id, gdrive_client_secret, gdrive_refresh_token FROM settings WHERE user_id = ? AND gdrive_refresh_token IS NOT NULL AND gdrive_refresh_token != ''")
+        .get(preferredUserId);
+    } else {
+      row = db
+        .prepare("SELECT gdrive_client_id, gdrive_client_secret, gdrive_refresh_token FROM settings WHERE gdrive_refresh_token IS NOT NULL AND gdrive_refresh_token != '' ORDER BY id DESC LIMIT 1")
+        .get();
+    }
     if (row?.gdrive_client_id && row?.gdrive_client_secret && row?.gdrive_refresh_token) {
       return {
         clientId: row.gdrive_client_id.trim(),
@@ -68,13 +76,21 @@ function getCredentials() {
   return null;
 }
 
-function getDriveClient() {
-  const creds = getCredentials();
+function getDriveClient(preferredUserId = null) {
+  const creds = getCredentials(preferredUserId);
   if (!creds) return null;
 
   const oauth2Client = new google.auth.OAuth2(creds.clientId, creds.clientSecret);
   oauth2Client.setCredentials({ refresh_token: creds.refreshToken });
   return google.drive({ version: 'v3', auth: oauth2Client });
+}
+
+function cancelScheduledSync() {
+  if (syncTimeout) {
+    clearTimeout(syncTimeout);
+    syncTimeout = null;
+  }
+  pendingSync = false;
 }
 
 function isValidSqliteBuffer(buf) {
@@ -109,8 +125,13 @@ async function getSqliteMetricsFromBuffer(buf) {
       categoriesCount: countOf('categories'),
       maxCategoryId: maxIdOf('categories'),
       assetsCount: countOf('assets'),
+      liabilitiesCount: countOf('liabilities'),
       investmentsCount: countOf('investments'),
-      liabilitiesCount: countOf('liabilities')
+      budgetsCount: countOf('budgets'),
+      goalsCount: countOf('goals'),
+      subscriptionsCount: countOf('subscriptions'),
+      insuranceCount: countOf('insurance'),
+      usersCount: countOf('users')
     };
     d.close();
     return metrics;
@@ -125,23 +146,32 @@ async function getSqliteMetricsFromBuffer(buf) {
  */
 async function pruneOldGoogleDriveBackups(drive, maxKeep = MAX_RETAINED_BACKUPS) {
   try {
-    const listRes = await drive.files.list({
-      q: "name contains 'networth-backup-' and trashed = false",
-      orderBy: 'modifiedTime desc',
-      pageSize: 100,
-      fields: 'files(id, name, modifiedTime, createdTime, size)'
-    });
-    const backups = listRes?.data?.files || [];
+    let backups = [];
+    let pageToken = undefined;
+    do {
+      const listRes = await drive.files.list({
+        q: "name contains 'networth-backup-' and trashed = false",
+        orderBy: 'modifiedTime desc',
+        pageSize: 100,
+        pageToken,
+        fields: 'nextPageToken, files(id, name, modifiedTime, createdTime, size)'
+      });
+      backups = backups.concat(listRes?.data?.files || []);
+      pageToken = listRes?.data?.nextPageToken;
+    } while (pageToken);
+
+    backups = backups.filter(f => /^networth-backup-\d{4}-\d{2}-\d{2}(?:-\d{4}Z?)?\.db$/i.test(f.name || ''));
     let pruned = 0;
     if (backups.length > maxKeep) {
       const toDelete = backups.slice(maxKeep);
       for (const oldFile of toDelete) {
         try {
-          await drive.files.delete({ fileId: oldFile.id });
+          // Move to Trash instead of permanent hard delete for extra safety
+          await drive.files.update({ fileId: oldFile.id, requestBody: { trashed: true } });
           pruned++;
-          console.log(`[GDrive Sync] Pruned old backup to save space: ${oldFile.name} (${oldFile.id})`);
+          console.log(`[GDrive Sync] Moved old backup to Trash: ${oldFile.name} (${oldFile.id})`);
         } catch (delErr) {
-          console.warn(`[GDrive Sync] Failed to delete old backup ${oldFile.name}:`, delErr.message);
+          console.warn(`[GDrive Sync] Failed to prune old backup ${oldFile.name}:`, delErr.message);
         }
       }
     }
@@ -223,10 +253,9 @@ async function restoreFromGoogleDrive(targetDbPath) {
       try { fs.copyFileSync(targetDbPath, targetDbPath + '.bak_pre_sync'); } catch (_) {}
     }
 
-    const tempPath = targetDbPath + '.downloading';
-    fs.writeFileSync(tempPath, buf);
-    fs.copyFileSync(tempPath, targetDbPath);
-    try { fs.unlinkSync(tempPath); } catch (_) {}
+    const { atomicWriteFileSync } = require('./db');
+    atomicWriteFileSync(targetDbPath, buf);
+    cancelScheduledSync();
     saveSyncState(targetDbPath, { lastSyncAt: targetFile.modifiedTime || new Date().toISOString(), lastError: null });
     console.log(`[GDrive Sync] ✓ Database successfully restored from Google Drive (${fs.statSync(targetDbPath).size} bytes)!`);
     return true;
@@ -243,12 +272,13 @@ async function restoreFromGoogleDrive(targetDbPath) {
 async function pullNewerFromGoogleDriveIfAvailable(targetDbPath, timeoutMs = 4500) {
   try {
     if (!fs.existsSync(targetDbPath)) return false;
-    const { hasPendingSync } = require('./db');
+    const { hasPendingSync, atomicWriteFileSync, getWriteSeq } = require('./db');
     if (hasPendingSync()) return false;
 
     const drive = getDriveClient();
     if (!drive) return false;
 
+    const writeSeqBefore = getWriteSeq();
     const listPromise = drive.files.list({
       q: "name = 'networth-live.db' and trashed = false",
       orderBy: 'modifiedTime desc',
@@ -263,12 +293,9 @@ async function pullNewerFromGoogleDriveIfAvailable(targetDbPath, timeoutMs = 450
     if (!liveFile?.modifiedTime) return false;
 
     const state = loadSyncState(targetDbPath);
-    const localRefMs = Math.max(
-      state.lastSyncAt ? new Date(state.lastSyncAt).getTime() : 0,
-      fs.statSync(targetDbPath).mtimeMs
-    );
+    const localRefMs = state.lastSyncAt ? new Date(state.lastSyncAt).getTime() : 0;
     const cloudModMs = new Date(liveFile.modifiedTime).getTime();
-    if (cloudModMs - localRefMs <= 10000) return false;
+    if (localRefMs && cloudModMs - localRefMs <= 10000) return false;
 
     const localBuf = fs.readFileSync(targetDbPath);
     const localMetrics = await getSqliteMetricsFromBuffer(localBuf);
@@ -279,16 +306,23 @@ async function pullNewerFromGoogleDriveIfAvailable(targetDbPath, timeoutMs = 450
     const cloudMetrics = await getSqliteMetricsFromBuffer(cloudBuf);
     if (!cloudMetrics) return false;
 
+    // Re-check after network I/O that no local write happened mid-flight
+    if (hasPendingSync() || getWriteSeq() !== writeSeqBefore) return false;
+
     const cloudHasMoreOrEqual = !localMetrics ||
       cloudMetrics.cashflowCount > localMetrics.cashflowCount ||
       cloudMetrics.maxCashflowId > localMetrics.maxCashflowId ||
       cloudMetrics.categoriesCount > localMetrics.categoriesCount ||
-      (cloudMetrics.cashflowCount === localMetrics.cashflowCount && cloudMetrics.assetsCount >= localMetrics.assetsCount);
+      cloudMetrics.assetsCount > localMetrics.assetsCount ||
+      cloudMetrics.investmentsCount > localMetrics.investmentsCount ||
+      cloudMetrics.liabilitiesCount > localMetrics.liabilitiesCount ||
+      (cloudModMs > localRefMs + 10000 && cloudMetrics.cashflowCount === localMetrics.cashflowCount && cloudMetrics.assetsCount >= localMetrics.assetsCount);
 
     if (!cloudHasMoreOrEqual) return false;
 
     try { fs.copyFileSync(targetDbPath, targetDbPath + '.bak_pre_sync'); } catch (_) {}
-    fs.writeFileSync(targetDbPath, cloudBuf);
+    atomicWriteFileSync(targetDbPath, cloudBuf);
+    cancelScheduledSync();
     saveSyncState(targetDbPath, { lastSyncAt: liveFile.modifiedTime, lastError: null });
     console.log(`[GDrive Sync] ✓ Pulled newer cloud DB on boot (${cloudMetrics.cashflowCount} txns, maxId=${cloudMetrics.maxCashflowId}).`);
     return true;
@@ -300,7 +334,7 @@ async function pullNewerFromGoogleDriveIfAvailable(targetDbPath, timeoutMs = 450
   }
 }
 
-async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb) {
+async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb, localMaxCashflowId = 0, lastSyncIso = null) {
   try {
     if (!isValidSqliteBuffer(cloudBuf)) return 0;
     const SQL = await initSqlJs();
@@ -314,6 +348,13 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb) {
         return res?.[0]?.values || [];
       } catch (_) { return []; }
     })();
+    const cloudAssetsById = new Map();
+    try {
+      const aRes = cloudDb.exec('SELECT id, name, user_id FROM assets');
+      for (const [aid, aname, auid] of (aRes?.[0]?.values || [])) {
+        cloudAssetsById.set(`${auid || 1}:${aid}`, aname);
+      }
+    } catch (_) {}
     const cloudCashflow = (() => {
       try {
         const res = cloudDb.exec('SELECT id, type, amount, category, date, description, is_recurring, frequency, account_id, to_account_id, adjust_balance, created_at, updated_at, user_id FROM cashflow');
@@ -322,6 +363,7 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb) {
     })();
     cloudDb.close();
 
+    const lastSyncMs = lastSyncIso ? new Date(lastSyncIso).getTime() : 0;
     let mergedCount = 0;
     withSkipCloudSync(() => {
       const tx = db.transaction(() => {
@@ -333,30 +375,55 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb) {
           }
         }
 
-        const localRows = db.prepare('SELECT user_id, date, type, amount, category, description FROM cashflow').all();
-        const sig = (r) => `${r.user_id || 1}|${r.date || ''}|${r.type || ''}|${Number(r.amount || 0)}|${r.category || ''}|${r.description || ''}`;
+        const localAssets = db.prepare('SELECT id, name, user_id FROM assets').all();
+        const localAssetByName = new Map();
+        const localAssetIds = new Set();
+        for (const a of localAssets) {
+          localAssetByName.set(`${a.user_id || 1}:${String(a.name || '').trim().toLowerCase()}`, a.id);
+          localAssetIds.add(`${a.user_id || 1}:${a.id}`);
+        }
+        const resolveLocalAssetId = (cloudUid, cloudAssetId) => {
+          if (!cloudAssetId) return null;
+          const uid = cloudUid || 1;
+          const cloudName = cloudAssetsById.get(`${uid}:${cloudAssetId}`);
+          if (cloudName) {
+            const byName = localAssetByName.get(`${uid}:${String(cloudName).trim().toLowerCase()}`);
+            if (byName) return byName;
+          }
+          return localAssetIds.has(`${uid}:${cloudAssetId}`) ? cloudAssetId : null;
+        };
+
+        const localRows = db.prepare('SELECT user_id, date, type, amount, category, description, created_at FROM cashflow').all();
+        const sig = (r) => `${r.user_id || 1}|${r.date || ''}|${r.type || ''}|${Number(r.amount || 0)}|${r.category || ''}|${r.description || ''}|${r.created_at || ''}`;
         const localSigs = new Set(localRows.map(sig));
 
         for (const row of cloudCashflow) {
-          const [, type, amount, category, date, description, isRecurring, frequency, accountId, toAccountId, adjustBalance, createdAt, updatedAt, userId] = row;
-          const s = `${userId || 1}|${date || ''}|${type || ''}|${Number(amount || 0)}|${category || ''}|${description || ''}`;
+          const [cid, type, amount, category, date, description, isRecurring, frequency, accountId, toAccountId, adjustBalance, createdAt, updatedAt, userId] = row;
+          const rowCreatedMs = createdAt ? new Date(String(createdAt).replace(' ', 'T') + (String(createdAt).includes('Z') ? '' : 'Z')).getTime() : 0;
+          // Only pull rows strictly created after local max id or after lastSyncMs so deliberate local deletions aren't resurrected
+          const isNewCloudAddition = Number(cid) > localMaxCashflowId || (lastSyncMs > 0 && rowCreatedMs > lastSyncMs);
+          if (!isNewCloudAddition) continue;
+
+          const s = `${userId || 1}|${date || ''}|${type || ''}|${Number(amount || 0)}|${category || ''}|${description || ''}|${createdAt || ''}`;
           if (!localSigs.has(s)) {
             localSigs.add(s);
+            const targetAccountId = resolveLocalAssetId(userId, accountId);
+            const targetToAccountId = resolveLocalAssetId(userId, toAccountId);
             db.prepare(`
               INSERT INTO cashflow (type, amount, category, date, description, is_recurring, frequency, account_id, to_account_id, adjust_balance, created_at, updated_at, user_id)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(type, amount, category, date, description || '', isRecurring || 0, frequency || null, accountId || null, toAccountId || null, adjustBalance ?? 1, createdAt || null, updatedAt || null, userId || 1);
+            `).run(type, amount, category, date, description || '', isRecurring || 0, frequency || null, targetAccountId, targetToAccountId, adjustBalance ?? 1, createdAt || null, updatedAt || null, userId || 1);
 
             const amt = Number(amount || 0);
             const shouldAdjust = adjustBalance !== 0 && amt > 0;
             if (shouldAdjust) {
-              if (type === 'expense' && accountId) {
-                db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, accountId, userId || 1);
-              } else if (type === 'income' && accountId) {
-                db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, accountId, userId || 1);
-              } else if (type === 'transfer' && accountId && toAccountId) {
-                db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, accountId, userId || 1);
-                db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, toAccountId, userId || 1);
+              if (type === 'expense' && targetAccountId) {
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, targetAccountId, userId || 1);
+              } else if (type === 'income' && targetAccountId) {
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, targetAccountId, userId || 1);
+              } else if (type === 'transfer' && targetAccountId && targetToAccountId) {
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, targetAccountId, userId || 1);
+                db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?").run(amt, targetToAccountId, userId || 1);
               }
             }
             mergedCount++;
@@ -376,13 +443,16 @@ async function mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb) {
  * Uploads targetDbPath to Google Drive (updating networth-live.db, and optionally creating a timestamped backup + pruning old ones).
  */
 async function uploadToGoogleDrive(targetDbPath, options = {}) {
-  const { createSnapshot = false, force = false } = options;
+  const { createSnapshot = false, force = false, userId = null } = options;
 
-  // Ensure in-memory SQLite state is flushed to disk before streaming
+  const { flushDbToDisk, getWriteSeq, atomicWriteFileSync, clearPendingSync, hasPendingSync, getDb, reloadDb } = require('./db');
+
+  // Ensure in-memory SQLite state is flushed to disk safely before capturing buffer
   try {
-    const { flushDbToDisk } = require('./db');
     flushDbToDisk();
-  } catch (_) {}
+  } catch (flushErr) {
+    return { success: false, error: `Database flush failed: ${flushErr.message}` };
+  }
 
   if (!fs.existsSync(targetDbPath) || fs.statSync(targetDbPath).size === 0) {
     return { success: false, error: 'Database file is empty or missing' };
@@ -393,7 +463,7 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
     return { success: false, error: 'Local database file failed integrity check' };
   }
 
-  const drive = getDriveClient();
+  const drive = getDriveClient(userId);
   if (!drive) {
     return { success: false, error: 'Google Drive not configured' };
   }
@@ -402,6 +472,9 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
     pendingSync = true;
     return { success: false, queued: true, error: 'Sync already in progress' };
   }
+
+  const writeSeqBefore = getWriteSeq();
+  let triggerPendingFollowUp = false;
 
   try {
     isSyncing = true;
@@ -419,52 +492,65 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
     if (existingLive && !force) {
       try {
         const localMetrics = await getSqliteMetricsFromBuffer(localBuf);
-        if (localMetrics && localMetrics.cashflowCount === 0 && localMetrics.assetsCount === 0 && localMetrics.investmentsCount === 0) {
+        const isLocalEmpty = localMetrics &&
+          localMetrics.cashflowCount === 0 &&
+          localMetrics.assetsCount === 0 &&
+          localMetrics.investmentsCount === 0 &&
+          localMetrics.liabilitiesCount === 0 &&
+          localMetrics.budgetsCount === 0 &&
+          localMetrics.goalsCount === 0 &&
+          localMetrics.subscriptionsCount === 0 &&
+          localMetrics.insuranceCount === 0;
+        if (isLocalEmpty) {
           console.warn('[GDrive Sync] Skipping upload: local DB has 0 records.');
-          isSyncing = false;
           return { success: false, skippedEmpty: true, error: 'Refused to overwrite cloud backup with an empty local database.' };
         }
         const cloudBuf = await downloadDriveFileBuffer(drive, existingLive.id);
         const cloudMetrics = await getSqliteMetricsFromBuffer(cloudBuf);
-        const { hasPendingSync, getDb, reloadDb, flushDbToDisk } = require('./db');
         const hasPending = hasPendingSync();
         const cloudHasNewerAdds = cloudMetrics && localMetrics && (
           cloudMetrics.maxCashflowId > localMetrics.maxCashflowId ||
           cloudMetrics.maxCategoryId > localMetrics.maxCategoryId ||
           cloudMetrics.cashflowCount > localMetrics.cashflowCount ||
-          cloudMetrics.categoriesCount > localMetrics.categoriesCount
+          cloudMetrics.categoriesCount > localMetrics.categoriesCount ||
+          cloudMetrics.assetsCount > localMetrics.assetsCount ||
+          cloudMetrics.investmentsCount > localMetrics.investmentsCount ||
+          cloudMetrics.liabilitiesCount > localMetrics.liabilitiesCount ||
+          cloudMetrics.goalsCount > localMetrics.goalsCount ||
+          cloudMetrics.budgetsCount > localMetrics.budgetsCount ||
+          cloudMetrics.insuranceCount > localMetrics.insuranceCount ||
+          cloudMetrics.subscriptionsCount > localMetrics.subscriptionsCount
         );
 
         if (cloudHasNewerAdds) {
-          if (!hasPending) {
-            // No local edits queued — pull newer cloud DB instead of overwriting it!
+          if (!hasPending && getWriteSeq() === writeSeqBefore) {
             try { fs.copyFileSync(targetDbPath, targetDbPath + '.bak_pre_sync'); } catch (_) {}
-            fs.writeFileSync(targetDbPath, cloudBuf);
+            atomicWriteFileSync(targetDbPath, cloudBuf);
             await reloadDb();
+            clearPendingSync();
+            cancelScheduledSync();
             saveSyncState(targetDbPath, { lastSyncAt: existingLive.modifiedTime || new Date().toISOString(), lastError: null });
             console.log(`[GDrive Sync] Pulled newer cloud DB instead of overwriting stale local (cloud=${cloudMetrics.cashflowCount}/${cloudMetrics.maxCashflowId} vs local=${localMetrics.cashflowCount}/${localMetrics.maxCashflowId}).`);
-            isSyncing = false;
             return {
               success: false,
               cloudNewer: true,
               pulledLatest: true,
-              error: 'Google Drive has newer transactions/categories from another device. Local data has been updated automatically.'
+              error: 'Google Drive has newer records from another device. Local data has been updated automatically.'
             };
           }
 
-          // Concurrent edits on both local & cloud: refuse blind overwrite on background sync unless merged safely
-          const merged = await mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb);
+          const state = loadSyncState(targetDbPath);
+          const merged = await mergeMissingCloudRecordsIntoLocal(cloudBuf, getDb, localMetrics.maxCashflowId || 0, state.lastSyncAt || null);
           if (merged > 0) {
             flushDbToDisk();
             localBuf = fs.readFileSync(targetDbPath);
             console.log(`[GDrive Sync] Merged ${merged} newer cloud record(s) with local pending writes before upload.`);
           } else {
             console.warn(`[GDrive Sync] Skipping upload: cloud networth-live.db has newer data (cloud=${cloudMetrics.cashflowCount}/${cloudMetrics.maxCashflowId} vs local=${localMetrics.cashflowCount}/${localMetrics.maxCashflowId}).`);
-            isSyncing = false;
             return {
               success: false,
               cloudNewer: true,
-              error: 'Google Drive has newer transactions/categories from another device. Click "Restore Latest" first so newer records are not erased.'
+              error: 'Google Drive has newer data from another device. Click "Restore Latest" first so newer records are not erased.'
             };
           }
         }
@@ -473,14 +559,21 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
       }
     }
 
+    // Re-read buffer if any local writes happened before network upload
+    if (getWriteSeq() !== writeSeqBefore) {
+      flushDbToDisk();
+      localBuf = fs.readFileSync(targetDbPath);
+    }
+    const uploadedSeq = getWriteSeq();
+
     let snapshotFileId = null;
     if (createSnapshot) {
       const now = new Date();
       const pad = (n) => String(n).padStart(2, '0');
-      const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+      const stamp = `${now.getUTCFullYear()}-${pad(now.getUTCMonth() + 1)}-${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}Z`;
       const snapFile = await drive.files.create({
         resource: { name: `networth-backup-${stamp}.db` },
-        media: { mimeType: 'application/octet-stream', body: fs.createReadStream(targetDbPath) },
+        media: { mimeType: 'application/octet-stream', body: Readable.from(localBuf) },
         fields: 'id, name'
       });
       snapshotFileId = snapFile?.data?.id || null;
@@ -491,14 +584,14 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
     if (existingLive) {
       await drive.files.update({
         fileId: existingLive.id,
-        media: { mimeType: 'application/octet-stream', body: fs.createReadStream(targetDbPath) }
+        media: { mimeType: 'application/octet-stream', body: Readable.from(localBuf) }
       });
       liveFileId = existingLive.id;
       console.log('[GDrive Sync] ✓ Google Drive updated: networth-live.db');
     } else {
       const created = await drive.files.create({
         resource: { name: 'networth-live.db' },
-        media: { mimeType: 'application/octet-stream', body: fs.createReadStream(targetDbPath) },
+        media: { mimeType: 'application/octet-stream', body: Readable.from(localBuf) },
         fields: 'id'
       });
       liveFileId = created?.data?.id || null;
@@ -510,10 +603,11 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
       pruneResult = await pruneOldGoogleDriveBackups(drive, MAX_RETAINED_BACKUPS);
     }
 
-    try {
-      const { clearPendingSync } = require('./db');
+    if (!pendingSync && getWriteSeq() === uploadedSeq) {
       clearPendingSync();
-    } catch (_) {}
+    } else {
+      triggerPendingFollowUp = true;
+    }
 
     const nowIso = new Date().toISOString();
     saveSyncState(targetDbPath, {
@@ -522,11 +616,6 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
       lastError: null
     });
 
-    isSyncing = false;
-    if (pendingSync) {
-      pendingSync = false;
-      setTimeout(() => uploadToGoogleDrive(targetDbPath, { createSnapshot: false }), 1500);
-    }
     return {
       success: true,
       fileId: snapshotFileId || liveFileId,
@@ -535,10 +624,15 @@ async function uploadToGoogleDrive(targetDbPath, options = {}) {
       totalBackupsInDrive: pruneResult.totalAfter
     };
   } catch (err) {
-    isSyncing = false;
     saveSyncState(targetDbPath, { lastError: err.message });
     console.error('[GDrive Sync] Upload failed (will retry automatically when online):', err.message);
     return { success: false, error: err.message };
+  } finally {
+    isSyncing = false;
+    if (pendingSync || triggerPendingFollowUp) {
+      pendingSync = false;
+      setTimeout(() => uploadToGoogleDrive(targetDbPath, { createSnapshot: false }), 1500);
+    }
   }
 }
 
@@ -615,6 +709,9 @@ function getCloudSyncStatus(targetDbPath) {
 module.exports = {
   getCredentials,
   getDriveClient,
+  isValidSqliteBuffer,
+  cancelScheduledSync,
+  isCloudSyncBusy: () => isSyncing,
   findLatestBackupFile,
   pruneOldGoogleDriveBackups,
   restoreFromGoogleDrive,

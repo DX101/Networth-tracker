@@ -44,6 +44,24 @@ const DEFAULT_CATEGORIES = {
   transfer: ['Transfer', 'Trading Account Fund', 'Stock Broker Deposit', 'Investment Deposit', 'ATM Cash Withdrawal', 'Wallet Top-up', 'Credit Card Payment', 'Savings Transfer', 'Other Transfer']
 };
 
+function getLocalDateStr(d = new Date()) {
+  const dt = d instanceof Date ? d : new Date(d);
+  if (isNaN(dt.getTime())) {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  }
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
+function safeParseJson(raw, fallback = null) {
+  if (!raw || raw === 'undefined' || raw === 'null') return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return fallback;
+  }
+}
+
 function parseSafeDate(val) {
   if (!val) return null;
   const d = new Date(val);
@@ -66,37 +84,56 @@ if (typeof window !== 'undefined' && window.electronAPI?.isElectron) {
   };
 }
 
-const OFFLINE_QUEUE_KEY = 'networth_offline_queue_v1';
+const OFFLINE_QUEUE_PREFIX = 'networth_offline_queue_v1_';
 const OFFLINE_CACHE_PREFIX = 'networth_cache_v1_';
 
-function getOfflineQueue() {
+function getActiveUserNamespace() {
+  if (typeof window === 'undefined') return 'anon';
+  const u = safeParseJson(localStorage.getItem('user'), null);
+  return u?.id ? String(u.id) : 'anon';
+}
+
+function getOfflineQueueKey() {
+  return OFFLINE_QUEUE_PREFIX + getActiveUserNamespace();
+}
+
+function getOfflineCacheKey(path) {
+  return `${OFFLINE_CACHE_PREFIX}${getActiveUserNamespace()}_${path}`;
+}
+
+function clearClientCaches() {
+  if (typeof window === 'undefined') return;
   try {
-    return JSON.parse(localStorage.getItem(OFFLINE_QUEUE_KEY) || '[]');
-  } catch (_) {
-    return [];
-  }
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(OFFLINE_CACHE_PREFIX)) toRemove.push(k);
+    }
+    toRemove.forEach(k => localStorage.removeItem(k));
+  } catch (_) {}
+}
+
+function getOfflineQueue() {
+  if (typeof window === 'undefined') return [];
+  return safeParseJson(localStorage.getItem(getOfflineQueueKey()), []);
 }
 
 function saveOfflineQueue(queue) {
   try {
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
+    localStorage.setItem(getOfflineQueueKey(), JSON.stringify(queue));
     window.dispatchEvent(new CustomEvent('offline:queue-changed', { detail: { count: queue.length } }));
   } catch (_) {}
 }
 
 function getCachedApiData(path) {
-  try {
-    const raw = localStorage.getItem(OFFLINE_CACHE_PREFIX + path);
-    return raw ? JSON.parse(raw) : null;
-  } catch (_) {
-    return null;
-  }
+  if (typeof window === 'undefined') return null;
+  return safeParseJson(localStorage.getItem(getOfflineCacheKey(path)), null);
 }
 
 function setCachedApiData(path, data) {
   try {
     if (data !== undefined && data !== null) {
-      localStorage.setItem(OFFLINE_CACHE_PREFIX + path, JSON.stringify(data));
+      localStorage.setItem(getOfflineCacheKey(path), JSON.stringify(data));
     }
   } catch (_) {}
 }
@@ -113,6 +150,12 @@ function mergeOfflineQueueIntoGet(path, baseData) {
           id: item.tempId,
           _offlineQueued: true
         });
+      } else if (item.path.startsWith('/cashflow/') && item.method === 'PUT' && item.body) {
+        const targetId = item.path.slice('/cashflow/'.length);
+        merged = merged.map(r => String(r.id) === String(targetId) ? { ...r, ...item.body, _offlineQueued: true } : r);
+      } else if (item.path.startsWith('/cashflow/') && item.method === 'DELETE') {
+        const targetId = item.path.slice('/cashflow/'.length);
+        merged = merged.filter(r => String(r.id) !== String(targetId));
       }
     }
     return merged;
@@ -120,7 +163,7 @@ function mergeOfflineQueueIntoGet(path, baseData) {
   if (path === '/assets' && Array.isArray(baseData)) {
     const cloned = baseData.map(a => ({ ...a }));
     for (const item of queue) {
-      if (item.path === '/cashflow' && item.method === 'POST' && item.body && item.body.adjust_balance !== false) {
+      if (item.path === '/cashflow' && item.method === 'POST' && item.body && item.body.adjust_balance !== false && item.body.adjust_balance !== 0) {
         const amt = Number(item.body.amount || 0);
         const acc = cloned.find(a => Number(a.id) === Number(item.body.account_id));
         const toAcc = cloned.find(a => Number(a.id) === Number(item.body.to_account_id));
@@ -156,20 +199,21 @@ async function flushOfflineQueue() {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return { synced: 0, remaining: getOfflineQueue().length };
   }
-  const queue = getOfflineQueue();
-  if (queue.length === 0) return { synced: 0, remaining: 0 };
+  const queueSnapshot = getOfflineQueue();
+  if (queueSnapshot.length === 0) return { synced: 0, remaining: 0 };
 
   isFlushingOffline = true;
   let synced = 0;
+  let droppedCount = 0;
   const remaining = [];
+  const processedIds = new Set(queueSnapshot.map(item => item.id));
   const token = localStorage.getItem('token');
   const baseUrl = getApiBase();
-
   const isRemoteServer = baseUrl.startsWith('http') && !baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost');
 
   try {
-    for (let i = 0; i < queue.length; i++) {
-      const item = queue[i];
+    for (let i = 0; i < queueSnapshot.length; i++) {
+      const item = queueSnapshot[i];
       try {
         const controller = new AbortController();
         const tid = setTimeout(() => controller.abort(), isRemoteServer ? 45000 : 12000);
@@ -183,48 +227,60 @@ async function flushOfflineQueue() {
         if (res.ok) {
           synced++;
         } else if (res.status >= 400 && res.status < 500) {
-          // Validation / auth error — drop or stop on 401
           if (res.status === 401) {
-            remaining.push(...queue.slice(i));
+            remaining.push(...queueSnapshot.slice(i));
             break;
           }
+          droppedCount++;
+          const errData = await res.json().catch(() => null);
+          showToast(`Offline change skipped (${item.method} ${item.path}): ${errData?.error || res.statusText}`, 'error');
         } else {
-          remaining.push(...queue.slice(i));
+          remaining.push(...queueSnapshot.slice(i));
           break;
         }
       } catch (_) {
-        remaining.push(...queue.slice(i));
+        remaining.push(...queueSnapshot.slice(i));
         break;
       }
     }
-    saveOfflineQueue(remaining);
+
+    // Preserve any new items queued concurrently while flush was awaiting network calls
+    const latestQueue = getOfflineQueue();
+    const concurrentNew = latestQueue.filter(item => !processedIds.has(item.id));
+    const mergedRemaining = [...remaining, ...concurrentNew];
+    saveOfflineQueue(mergedRemaining);
+
     if (synced > 0) {
-      // Trigger server-side cloud sync once offline mutations reach the server
       try {
         await fetch(`${baseUrl}/backup/sync-pending`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }
         });
       } catch (_) {}
-      window.dispatchEvent(new CustomEvent('offline:synced', { detail: { synced, remaining: remaining.length } }));
-      showToast(`✓ Synced ${synced} offline transaction${synced > 1 ? 's' : ''} to server & cloud!`, 'success');
+      window.dispatchEvent(new CustomEvent('offline:synced', { detail: { synced, dropped: droppedCount, remaining: mergedRemaining.length } }));
+      showToast(`✓ Synced ${synced} offline item${synced > 1 ? 's' : ''} to server & cloud!`, 'success');
     }
+    return { synced, dropped: droppedCount, remaining: mergedRemaining.length };
   } finally {
     isFlushingOffline = false;
   }
-  return { synced, remaining: remaining.length };
+}
+
+function isSimpleCrudQueuePath(path, method) {
+  const clean = path.split('?')[0];
+  const segments = clean.split('/').filter(Boolean);
+  const crudRoots = new Set(['cashflow', 'assets', 'liabilities', 'investments', 'budgets', 'goals', 'subscriptions', 'insurance', 'categories']);
+  if (clean === '/settings' && method === 'PUT') return true;
+  if (segments.length === 1 && method === 'POST' && crudRoots.has(segments[0])) return true;
+  if (segments.length === 2 && (method === 'PUT' || method === 'DELETE') && crudRoots.has(segments[0])) return true;
+  return false;
 }
 
 async function api(path, options = {}) {
   const token = localStorage.getItem('token');
   const baseUrl = getApiBase();
   const method = (options.method || 'GET').toUpperCase();
-  const isQueueableWrite = ['POST', 'PUT', 'DELETE'].includes(method) && (
-    path.startsWith('/cashflow') || path.startsWith('/assets') || path.startsWith('/liabilities') ||
-    path.startsWith('/investments') || path.startsWith('/budgets') || path.startsWith('/goals') ||
-    path.startsWith('/subscriptions') || path.startsWith('/insurance') ||
-    path.startsWith('/categories') || path === '/settings'
-  );
+  const isQueueableWrite = ['POST', 'PUT', 'DELETE'].includes(method) && isSimpleCrudQueuePath(path, method);
 
   const handleOfflineFallback = () => {
     if (method === 'GET') {
@@ -237,6 +293,26 @@ async function api(path, options = {}) {
       let parsedBody = null;
       try { parsedBody = options.body ? JSON.parse(options.body) : null; } catch (_) {}
       const queue = getOfflineQueue();
+      const segments = path.split('?')[0].split('/').filter(Boolean);
+
+      // Update or cancel an offline_* queued item in-place cleanly
+      if (segments.length === 2 && segments[1].startsWith('offline_')) {
+        const tempTargetId = segments[1];
+        const idx = queue.findIndex(q => q.tempId === tempTargetId || q.id === tempTargetId);
+        if (idx !== -1) {
+          if (method === 'DELETE') {
+            queue.splice(idx, 1);
+            saveOfflineQueue(queue);
+            return { success: true, _offlineQueued: true };
+          }
+          if (method === 'PUT' && parsedBody) {
+            queue[idx] = { ...queue[idx], body: { ...(queue[idx].body || {}), ...parsedBody } };
+            saveOfflineQueue(queue);
+            return { ...queue[idx].body, id: tempTargetId, _offlineQueued: true };
+          }
+        }
+      }
+
       const tempId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       queue.push({ id: tempId, tempId, path, method, body: parsedBody, createdAt: new Date().toISOString() });
       saveOfflineQueue(queue);
@@ -284,6 +360,7 @@ async function api(path, options = {}) {
   if (!res.ok) {
     if (res.status === 401 && !path.includes('/auth/login') && !path.includes('/auth/register')) {
       if (typeof window !== 'undefined') {
+        clearClientCaches();
         localStorage.removeItem('token');
         localStorage.removeItem('user');
         window.dispatchEvent(new Event('auth:expired'));
@@ -475,7 +552,7 @@ function getRate(fromCur, toCur, settings) {
 
 function getDualCurrencyStats(item, settings) {
   const isForeign = item.currency && item.currency !== settings.currency;
-  const isUsdStockTrackedInInr = !isForeign && item.ticker && !item.ticker.includes('.') && !item.ticker.includes(':');
+  const isUsdStockTrackedInInr = !isForeign && (settings?.currency || 'INR') === 'INR' && item.ticker && !item.ticker.includes('.') && !item.ticker.includes(':');
   const usdRate = convertValue(1, 'USD', settings) || 94.0;
 
   if (isForeign) {
@@ -637,8 +714,10 @@ function MiniRow({ label, value, settings, tone = '', suffix = '' }) {
 
 function BreakdownPanel({ type, data, totals, settings }) {
   if (!type || !data) return null;
-  const income = (data.cashflow || []).filter((x) => x.type === 'income').reduce((s, x) => s + Number(x.amount || 0), 0);
-  const expenses = (data.cashflow || []).filter((x) => x.type === 'expense').reduce((s, x) => s + Number(x.amount || 0), 0);
+  const currentMonthKey = getLocalDateStr().slice(0, 7);
+  const monthCashflow = (data.cashflow || []).filter(x => typeof x.date === 'string' && x.date.slice(0, 7) === currentMonthKey);
+  const income = monthCashflow.filter((x) => x.type === 'income').reduce((s, x) => s + convertValue(x.amount, x.currency, settings), 0);
+  const expenses = monthCashflow.filter((x) => x.type === 'expense').reduce((s, x) => s + convertValue(x.amount, x.currency, settings), 0);
   const progress = (totals?.assets || 0) > 0 ? Math.min(100, Math.max(0, ((totals?.networth || 0) / totals.assets) * 100)) : 0;
   const title = type === 'pnl' ? 'Investment P&L' : type.charAt(0).toUpperCase() + type.slice(1);
 
@@ -653,7 +732,7 @@ function BreakdownPanel({ type, data, totals, settings }) {
         <div className="dropdown-grid three">
           <MiniRow label="Assets + Investments" value={totals?.assets || 0} settings={settings} tone="good" />
           <MiniRow label="Liabilities" value={totals?.liabilities || 0} settings={settings} tone="bad" />
-          <MiniRow label="Monthly Net Cash Flow" value={totals?.netCashflow || 0} settings={settings} tone={(totals?.netCashflow || 0) >= 0 ? 'good' : 'bad'} />
+          <MiniRow label="Monthly Net Cash Flow" value={totals?.monthlyNetCashflow ?? totals?.netCashflow ?? 0} settings={settings} tone={(totals?.monthlyNetCashflow ?? totals?.netCashflow ?? 0) >= 0 ? 'good' : 'bad'} />
           <MiniRow label="Net Worth" value={totals?.networth || 0} settings={settings} />
         </div>
       </div>
@@ -664,13 +743,13 @@ function BreakdownPanel({ type, data, totals, settings }) {
     return (
       <div className="breakdown-card elegant-dropdown">
         <div className="dropdown-head">
-          <h3>Cash Flow Breakdown</h3>
+          <h3>Cash Flow Breakdown (This Month)</h3>
           <span>{money(income - expenses, settings)}</span>
         </div>
         <div className="dropdown-grid three">
           <MiniRow label="Income" value={income} settings={settings} tone="good" />
           <MiniRow label="Expenses" value={expenses} settings={settings} tone="bad" />
-          <MiniRow label="Savings Rate" value={income ? ((income - expenses) / income) * 100 : 0} settings={{ currency_symbol: '' }} />
+          <MiniRow label="Savings Rate" value={income > 0 ? ((income - expenses) / income) * 100 : 0} settings={{ currency_symbol: '' }} suffix="%" />
         </div>
         <RecentCashFlow rows={(data.cashflow || []).slice(0, 5)} settings={settings} compact />
       </div>
@@ -683,7 +762,7 @@ function BreakdownPanel({ type, data, totals, settings }) {
     ? rows.map(r => ({ name: r.asset_name || r.name, value: investmentCurrentValue(r, settings) }))
     : type === 'pnl'
     ? rows.map(r => ({ name: r.asset_name || r.name, value: investmentCurrentValue(r, settings) - investmentInvestedAmount(r, settings) }))
-    : byCategory(rows);
+    : byCategory(rows, 'current_value', settings);
   const pieData = chartData.filter(d => d.value > 0);
 
   return (
@@ -872,12 +951,14 @@ function formatDate(value, settings) {
   return `${day}/${month}/${year}`;
 }
 
-function byCategory(rows, key = 'current_value') {
+function byCategory(rows, key = 'current_value', settings = null) {
   const grouped = {};
   (rows || []).forEach((row) => {
     if (!row) return;
     const cat = row.category || 'Uncategorized';
-    grouped[cat] = (grouped[cat] || 0) + Number(row[key] || 0);
+    const raw = Number(row[key] || 0);
+    const val = settings ? convertValue(raw, row.currency, settings) : raw;
+    grouped[cat] = (grouped[cat] || 0) + val;
   });
   return Object.entries(grouped).map(([name, value]) => ({ name, value }));
 }
@@ -1517,7 +1598,7 @@ function Table({ columns, rows, onEdit, onDelete, searchPlaceholder = '🔍 Sear
 
   const filteredRows = useMemo(() => {
     return rows.filter(row => {
-      if (categoryFilter !== 'all' && row.category && row.category !== categoryFilter) {
+      if (categoryFilter !== 'all' && row.category !== categoryFilter) {
         return false;
       }
       if (searchTerm.trim()) {
@@ -1725,7 +1806,7 @@ function PerformanceGraph({ config, settings, refreshKey = 0, liveRows = [] }) {
     
     // Get the date key for each item
     const getDateKey = (item) => {
-      const raw = item.date_added || item.buy_date || item.date || new Date().toISOString();
+      const raw = item.date_added || item.buy_date || item.date || getLocalDateStr();
       return String(raw).slice(0, 10);
     };
 
@@ -1862,10 +1943,11 @@ function BudgetPlanner({ settings }) {
     html2pdf().set(opt).from(element).save();
   }
   const yearOptions = Array.from({ length: 7 }, (_, i) => today.getFullYear() - 2 + i);
+  const lastDayOfMonth = String(new Date(year, month, 0).getDate()).padStart(2, '0');
   const chartRows = summary.categories.map(c => ({ name: c.category, Budget: Number(c.monthly_limit || 0), Spent: Number(c.spent || 0) }));
   const budgetFields = [{ name: 'category', label: 'Category' }, { name: 'monthly_limit', label: 'Budget Amount', type: 'number' }, { name: 'start_date', label: 'Start Date', type: 'date' }, { name: 'end_date', label: 'End Date', type: 'date' }, { name: 'notes', label: 'Notes' }];
   const expenseFields = [{ name: 'title', label: 'Expense Title' }, { name: 'amount', label: 'Amount', type: 'number' }, { name: 'date', label: 'Date', type: 'date' }, { name: 'notes', label: 'Notes' }];
-  return <section className="page budget-page"><div className="page-head"><div><h1>Budget Planner</h1><p className="muted">Independent budget planning with manual categories, date range, expense tracking.</p></div><button onClick={() => setEditing({ start_date: `${year}-${String(month).padStart(2, '0')}-01`, end_date: `${year}-${String(month).padStart(2, '0')}-28` })}>+ Add Budget</button></div><div className="budget-filters"><select value={month} onChange={e => setMonth(Number(e.target.value))}>{MONTHS.map((l, i) => <option key={l} value={i + 1}>{l}</option>)}</select><select value={year} onChange={e => setYear(Number(e.target.value))}>{yearOptions.map(v => <option key={v} value={v}>{v}</option>)}</select></div>{error && <div className="error">{error}</div>}      <div className="cards budget-cards">
+  return <section className="page budget-page"><div className="page-head"><div><h1>Budget Planner</h1><p className="muted">Independent budget planning with manual categories, date range, expense tracking.</p></div><button onClick={() => setEditing({ start_date: `${year}-${String(month).padStart(2, '0')}-01`, end_date: `${year}-${String(month).padStart(2, '0')}-${lastDayOfMonth}` })}>+ Add Budget</button></div><div className="budget-filters"><select value={month} onChange={e => setMonth(Number(e.target.value))}>{MONTHS.map((l, i) => <option key={l} value={i + 1}>{l}</option>)}</select><select value={year} onChange={e => setYear(Number(e.target.value))}>{yearOptions.map(v => <option key={v} value={v}>{v}</option>)}</select></div>{error && <div className="error">{error}</div>}      <div className="cards budget-cards">
         <div className="card stat-card stat-teal">
           <div className="stat-card-head">
             <span className="stat-icon-chip">🎯</span>
@@ -1900,7 +1982,7 @@ function BudgetPlanner({ settings }) {
             {Number(summary.percent_used || 0) > 100 ? 'Over limit' : 'On track'}
           </small>
         </div>
-      </div><div className="budget-layout"><Chart title="Budget vs. Actual Spending"><BarChart data={chartRows}><CartesianGrid strokeDasharray="3 3" stroke="#1e293b" /><XAxis dataKey="name" /><YAxis /><Tooltip content={<PremiumTooltip settings={settings} />} cursor={{ fill: 'rgba(20,184,166,0.08)' }} /><Bar dataKey="Budget" fill="#14b8a6" radius={[8,8,0,0]} /><Bar dataKey="Spent" fill="#f59e0b" radius={[8,8,0,0]} /></BarChart></Chart><div className="budget-breakdown card"><h3>Category Breakdown</h3>{summary.categories.length === 0 ? <p className="muted">No budgets yet.</p> : summary.categories.map(item => { const p = Number(item.percent_used || 0); return <div className="budget-progress" key={item.id}><div className="budget-progress-head"><strong>{item.category}</strong><span>{money(item.spent, settings)} / {money(item.monthly_limit, settings)} {'\u2022'} {p.toFixed(1)}%</span></div><div className="budget-track"><div style={{ width: `${Math.min(p, 100)}%` }} /></div></div>; })}</div></div><div className="budget-list">{budgets.map(b => <div className="budget-detail card" key={b.id} id={`budget-card-${b.id}`}><div className="budget-detail-head"><div><h3>{b.category}</h3><p className="muted">{formatDate(b.start_date, settings)}{b.end_date ? ` - ${formatDate(b.end_date, settings)}` : ''}</p></div><div className="actions" data-html2canvas-ignore="true"><button className="secondary" onClick={() => exportBudgetToPDF(b)}>Export PDF</button><button className="secondary" onClick={() => setEditing(b)}>Edit</button><button className="danger" onClick={() => removeBudget(b.id)}>Delete</button></div></div><div className="budget-metrics"><MiniRow label="Budget" value={b.monthly_limit} settings={settings} tone="good" /><MiniRow label="Spent" value={b.spent} settings={settings} tone="bad" /><MiniRow label="Remaining" value={b.remaining} settings={settings} tone={b.remaining >= 0 ? 'good' : 'bad'} /><MiniRow label="Used" value={Number(b.percent_used || 0).toFixed(1)} settings={{ currency_symbol: '' }} suffix="%" /></div><div className="budget-detail-grid"><div><div className="section-title"><h3>Expenses</h3><button data-html2canvas-ignore="true" onClick={() => setExpenseBudget(b)}>+ Add Expense</button></div><div className="budget-expenses">{b.expenses?.length ? b.expenses.map(e => <div className="budget-expense-row" key={e.id}><div><strong>{e.title}</strong><small>{formatDate(e.date, settings)}{e.notes ? ` \u2022 ${e.notes}` : ''}</small></div><div className="actions"><span>{money(e.amount, settings)}</span><button data-html2canvas-ignore="true" className="danger" onClick={() => removeExpense(b.id, e.id)}>Delete</button></div></div>) : <p className="muted">No expenses yet.</p>}</div></div>{(() => { const pieData = [...(b.expenses || []).map(e => ({ name: e.title, value: Number(e.amount || 0) }))]; const rem = Math.max(Number(b.remaining || 0), 0); if (rem > 0) pieData.push({ name: 'Remaining', value: rem }); if (pieData.length === 0) pieData.push({ name: 'Empty', value: 1 }); return <div className="chart-card"><div className="chart-head"><h3>{b.category} Expense Split</h3></div><div style={{ display: 'flex', justifyContent: 'center' }}><PieChart width={350} height={260}><Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={50} outerRadius={88} paddingAngle={pieData.length > 1 ? 3 : 0}>{pieData.map((entry, i) => <Cell key={i} fill={entry.name === 'Remaining' ? '#334155' : entry.name === 'Empty' ? '#1e293b' : COLORS[i % COLORS.length]} />)}</Pie><Tooltip content={<PremiumTooltip settings={settings} />} /></PieChart></div></div>; })()}</div></div>)}</div>{editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} Budget`} fields={budgetFields} initial={editing} onCancel={() => setEditing(null)} onSave={saveBudget} />}{expenseBudget && <Modal title={`Add Expense \u2022 ${expenseBudget.category}`} fields={expenseFields} initial={{ date: new Date().toISOString().slice(0, 10) }} onCancel={() => setExpenseBudget(null)} onSave={addExpense} />}</section>;
+      </div><div className="budget-layout"><Chart title="Budget vs. Actual Spending"><BarChart data={chartRows}><CartesianGrid strokeDasharray="3 3" stroke="#1e293b" /><XAxis dataKey="name" /><YAxis /><Tooltip content={<PremiumTooltip settings={settings} />} cursor={{ fill: 'rgba(20,184,166,0.08)' }} /><Bar dataKey="Budget" fill="#14b8a6" radius={[8,8,0,0]} /><Bar dataKey="Spent" fill="#f59e0b" radius={[8,8,0,0]} /></BarChart></Chart><div className="budget-breakdown card"><h3>Category Breakdown</h3>{summary.categories.length === 0 ? <p className="muted">No budgets yet.</p> : summary.categories.map(item => { const p = Number(item.percent_used || 0); return <div className="budget-progress" key={item.id}><div className="budget-progress-head"><strong>{item.category}</strong><span>{money(item.spent, settings)} / {money(item.monthly_limit, settings)} {'\u2022'} {p.toFixed(1)}%</span></div><div className="budget-track"><div style={{ width: `${Math.min(p, 100)}%` }} /></div></div>; })}</div></div><div className="budget-list">{budgets.map(b => <div className="budget-detail card" key={b.id} id={`budget-card-${b.id}`}><div className="budget-detail-head"><div><h3>{b.category}</h3><p className="muted">{formatDate(b.start_date, settings)}{b.end_date ? ` - ${formatDate(b.end_date, settings)}` : ''}</p></div><div className="actions" data-html2canvas-ignore="true"><button className="secondary" onClick={() => exportBudgetToPDF(b)}>Export PDF</button><button className="secondary" onClick={() => setEditing(b)}>Edit</button><button className="danger" onClick={() => removeBudget(b.id)}>Delete</button></div></div><div className="budget-metrics"><MiniRow label="Budget" value={b.monthly_limit} settings={settings} tone="good" /><MiniRow label="Spent" value={b.spent} settings={settings} tone="bad" /><MiniRow label="Remaining" value={b.remaining} settings={settings} tone={b.remaining >= 0 ? 'good' : 'bad'} /><MiniRow label="Used" value={Number(b.percent_used || 0).toFixed(1)} settings={{ currency_symbol: '' }} suffix="%" /></div><div className="budget-detail-grid"><div><div className="section-title"><h3>Expenses</h3><button data-html2canvas-ignore="true" onClick={() => setExpenseBudget(b)}>+ Add Expense</button></div><div className="budget-expenses">{b.expenses?.length ? b.expenses.map(e => <div className="budget-expense-row" key={e.id}><div><strong>{e.title}</strong><small>{formatDate(e.date, settings)}{e.notes ? ` \u2022 ${e.notes}` : ''}</small></div><div className="actions"><span>{money(e.amount, settings)}</span><button data-html2canvas-ignore="true" className="danger" onClick={() => removeExpense(b.id, e.id)}>Delete</button></div></div>) : <p className="muted">No expenses yet.</p>}</div></div>{(() => { const pieData = [...(b.expenses || []).map(e => ({ name: e.title, value: Number(e.amount || 0) }))]; const rem = Math.max(Number(b.remaining || 0), 0); if (rem > 0) pieData.push({ name: 'Remaining', value: rem }); if (pieData.length === 0) pieData.push({ name: 'Empty', value: 1 }); return <div className="chart-card"><div className="chart-head"><h3>{b.category} Expense Split</h3></div><div style={{ width: '100%', height: 260 }}><ResponsiveContainer width="100%" height={260}><PieChart><Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={50} outerRadius={88} paddingAngle={pieData.length > 1 ? 3 : 0}>{pieData.map((entry, i) => <Cell key={i} fill={entry.name === 'Remaining' ? '#334155' : entry.name === 'Empty' ? '#1e293b' : COLORS[i % COLORS.length]} />)}</Pie><Tooltip content={<PremiumTooltip settings={settings} />} /></PieChart></ResponsiveContainer></div></div>; })()}</div></div>)}</div>{editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} Budget`} fields={budgetFields} initial={editing} onCancel={() => setEditing(null)} onSave={saveBudget} />}{expenseBudget && <Modal title={`Add Expense \u2022 ${expenseBudget.category}`} fields={expenseFields} initial={{ date: getLocalDateStr() }} onCancel={() => setExpenseBudget(null)} onSave={addExpense} />}</section>;
 }
 
 function Modal({ title, fields, initial, onCancel, onSave, settings }) {
@@ -2208,20 +2290,20 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
           {isForeign && (
             <div style={{ background: 'rgba(56, 189, 248, 0.08)', border: '1px solid #0284c7', borderRadius: '10px', padding: '12px' }}>
               <div style={{ fontSize: '12px', color: '#38bdf8', fontWeight: 600, marginBottom: '6px' }}>
-                🇮🇳 Live INR Equivalent (1 {asset.currency} ≈ {money(rate, settings)})
+                Live {settings.currency || 'INR'} Equivalent (1 {asset.currency} ≈ {money(rate, settings)})
               </div>
               <label style={{ fontSize: '13px' }}>
-                Price in INR (₹)
+                Price in {settings.currency || 'INR'} ({settings.currency_symbol || '₹'})
                 <input 
                   type="number" 
                   step="any" 
                   value={inrPrice} 
                   onChange={e => handleInrChange(e.target.value)} 
-                  placeholder="Enter price in INR"
+                  placeholder={`Enter price in ${settings.currency || 'INR'}`}
                 />
               </label>
               <small style={{ color: '#94a3b8', fontSize: '11px', marginTop: '4px', display: 'block' }}>
-                Editing either INR or {asset.currency} auto-calculates the other in real time.
+                Editing either {settings.currency || 'INR'} or {asset.currency} auto-calculates the other in real time.
               </small>
             </div>
           )}
@@ -2764,6 +2846,10 @@ function Dashboard({ settings, categories }) {
     const inv = data.investments.reduce((s, x) => s + investmentCurrentValue(x, settings), 0);
     const invCost = data.investments.reduce((s, x) => s + investmentInvestedAmount(x, settings), 0);
     const ncf = data.cashflow.reduce((s, x) => s + (x.type === 'transfer' ? 0 : convertValue(x.type === 'income' ? x.amount : -x.amount, x.currency, settings)), 0);
+    const curMonthKey = getLocalDateStr().slice(0, 7);
+    const monthlyNcf = data.cashflow
+      .filter(x => typeof x.date === 'string' && x.date.slice(0, 7) === curMonthKey && x.type !== 'transfer')
+      .reduce((s, x) => s + convertValue(x.type === 'income' ? x.amount : -x.amount, x.currency, settings), 0);
     const unadjustedNcf = data.cashflow.filter(x => !x.adjust_balance && x.type !== 'transfer')
       .reduce((s, x) => s + convertValue(x.type === 'income' ? x.amount : -x.amount, x.currency, settings), 0);
     const assets = dA + inv + insCash;
@@ -2774,6 +2860,7 @@ function Dashboard({ settings, categories }) {
       investments: inv,
       invested: invCost,
       netCashflow: ncf,
+      monthlyNetCashflow: monthlyNcf,
       pnl: inv - invCost,
       networth: assets - liab + unadjustedNcf
     };
@@ -2810,8 +2897,9 @@ function Dashboard({ settings, categories }) {
       runningLiabilities += items.l.reduce((sum, item) => sum + convertValue(item.current_value, item.currency, settings), 0);
       runningInvestments += items.i.reduce((sum, item) => sum + investmentCurrentValue(item, settings), 0);
       
-      const dayIncome = items.cf.filter(e => e.type === 'income').reduce((sum, e) => sum + convertValue(e.amount, e.currency, settings), 0);
-      const dayExpense = items.cf.filter(e => e.type === 'expense').reduce((sum, e) => sum + convertValue(e.amount, e.currency, settings), 0);
+      // Only include unadjusted cashflow so transactions already applied to bank balances aren't double-counted
+      const dayIncome = items.cf.filter(e => e.type === 'income' && !e.adjust_balance).reduce((sum, e) => sum + convertValue(e.amount, e.currency, settings), 0);
+      const dayExpense = items.cf.filter(e => e.type === 'expense' && !e.adjust_balance).reduce((sum, e) => sum + convertValue(e.amount, e.currency, settings), 0);
       runningCashflow += (dayIncome - dayExpense);
 
       dailyNetWorth[d] = runningAssets - runningLiabilities + runningInvestments + runningCashflow;
@@ -2862,7 +2950,7 @@ function Dashboard({ settings, categories }) {
          const day = dObj.getDay();
          const monday = new Date(dObj);
          monday.setDate(dObj.getDate() - (day === 0 ? 6 : day - 1));
-         byWeek[monday.toISOString().slice(0, 10)] = dailyNetWorth[d];
+         byWeek[getLocalDateStr(monday)] = dailyNetWorth[d];
        }
        return Object.entries(byWeek).map(([key, nw]) => ({ date: key, netWorth: nw }));
     }
@@ -2882,7 +2970,7 @@ function Dashboard({ settings, categories }) {
         const day = d.getDay();
         const monday = new Date(d);
         monday.setDate(d.getDate() - (day === 0 ? 6 : day - 1));
-        key = monday.toISOString().slice(0, 10);
+        key = getLocalDateStr(monday);
       } else if (cashflowPeriod === 'all' || cashflowPeriod === 'month') {
         key = cf.date.slice(0, 7); // YYYY-MM
       } else {
@@ -2937,7 +3025,7 @@ function Dashboard({ settings, categories }) {
       ...data.assets.map(e => ({ category: e.category || 'Other', current_value: e.current_value, currency: e.currency })),
       ...data.investments.map(e => ({ category: normalizeInvestmentCategory(e.category || 'Investments'), current_value: investmentCurrentValue(e, settings), currency: settings.currency }))
     ];
-    return byCategory(baseData);
+    return byCategory(baseData, 'current_value', settings);
   }, [data.assets, data.investments, settings]);
 
   const investmentPerformanceChartData = useMemo(() => {
@@ -2967,13 +3055,13 @@ function Dashboard({ settings, categories }) {
       if (!grouped[cat]) {
         grouped[cat] = { category: cat, invested_amount: 0, current_value: 0 };
       }
-      grouped[cat].invested_amount += Number(inv.invested_amount || (Number(inv.buy_price || 0) * Number(inv.quantity || 0)));
-      grouped[cat].current_value += Number(inv.current_value || (Number(inv.current_price || 0) * Number(inv.quantity || 0)));
+      grouped[cat].invested_amount += investmentInvestedAmount(inv, settings);
+      grouped[cat].current_value += investmentCurrentValue(inv, settings);
     }
     return Object.values(grouped).sort((a, b) => b.current_value - a.current_value);
-  }, [data.investments, investmentPeriod, investmentDates]);
+  }, [data.investments, investmentPeriod, investmentDates, settings]);
 
-  const liabilityChartData = byCategory(data.liabilities);
+  const liabilityChartData = useMemo(() => byCategory(data.liabilities, 'current_value', settings), [data.liabilities, settings]);
 
   const networthGradients = assetChartData.map((entry, i) => (
     <linearGradient key={`nw-grad-${i}`} id={`nw-assetGrad-${i}`} x1="0" y1="0" x2="1" y2="1">
@@ -3109,7 +3197,7 @@ function Dashboard({ settings, categories }) {
   ] : [];
 
   async function quickAdd(form) {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalDateStr();
     const endpoints = {
       asset: '/assets',
       liability: '/liabilities',
@@ -3156,7 +3244,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
               <StatCard id="networth" label="Net Worth" value={totals.networth} hint="Assets + investments - liabilities + cash flow" color="teal" breakdown={breakdown} setBreakdown={setBreakdown} settings={settings} />
               <StatCard id="assets" label="Total Assets" value={totals.assets} hint={`${data.assets.length} assets + ${data.investments.length} investments`} color="emerald" breakdown={breakdown} setBreakdown={setBreakdown} settings={settings} />
               <StatCard id="liabilities" label="Total Liabilities" value={totals.liabilities} hint={`${data.liabilities.length} records`} color="red" breakdown={breakdown} setBreakdown={setBreakdown} settings={settings} />
-              <StatCard id="cashflow" label="Monthly Cash Flow" value={totals.netCashflow} hint="Income minus expenses" color="blue" breakdown={breakdown} setBreakdown={setBreakdown} settings={settings} />
+              <StatCard id="cashflow" label="Monthly Cash Flow" value={totals.monthlyNetCashflow} hint="This month: Income minus expenses" color="blue" breakdown={breakdown} setBreakdown={setBreakdown} settings={settings} />
               <StatCard id="investments" label="Investments" value={totals.investments} hint="Current market value" color="purple" breakdown={breakdown} setBreakdown={setBreakdown} settings={settings} />
               <StatCard id="pnl" label="Investment P&L" value={totals.pnl} hint="Current - invested" color="yellow" breakdown={breakdown} setBreakdown={setBreakdown} settings={settings} />
             </div>
@@ -3167,7 +3255,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
               <h3>Active Goals</h3>
               <div className="dashboard-goals-grid">
                 {data.goals.slice(0, 4).map(g => {
-                  const pct = Math.min(100, Math.round(((g.current_amount || 0) / g.target_amount) * 100));
+                  const pct = Number(g.target_amount) > 0 ? Math.min(100, Math.round(((g.current_amount || 0) / g.target_amount) * 100)) : 0;
                   const radius = 24;
                   const circumference = 2 * Math.PI * radius;
                   const strokeDashoffset = circumference - (pct / 100) * circumference;
@@ -4157,7 +4245,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                       const url = URL.createObjectURL(blob);
                       const a = document.createElement('a');
                       a.href = url;
-                      a.download = `networth-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                      a.download = `networth-backup-${getLocalDateStr()}.json`;
                       a.click();
                       URL.revokeObjectURL(url);
                       alert('✓ Backup exported successfully!');
@@ -4179,7 +4267,9 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                   accept=".json"
                   style={{ display: 'none' }}
                   onChange={async (e) => {
-                    const file = e.target.files?.[0];
+                    const inputEl = e.target;
+                    const file = inputEl.files?.[0];
+                    inputEl.value = '';
                     if (!file) return;
                     if (!window.confirm(`Import portfolio from ${file.name}? This will populate your accounts, investments, and settings.`)) return;
                     try {
@@ -4518,7 +4608,7 @@ function PortfolioTracker({ settings, categories }) {
 
   const prepareLotForEditing = (lot) => {
     if (!lot) return null;
-    if (isNps(lot.category) && Number(lot.quantity) > 1 && Number(lot.buy_price) < 1000) {
+    if (isNps(lot.category) && Number(lot.quantity) > 1) {
       return {
         ...lot,
         buy_price: Number((Number(lot.buy_price || 0) * Number(lot.quantity)).toFixed(2)),
@@ -5005,7 +5095,7 @@ function PortfolioTracker({ settings, categories }) {
                             </div>
                             {lotStats.hasDual && (
                               <div style={{ fontSize: '10px', color: '#64748b' }}>
-                                {showInrPrimary ? `${lotStats.nativePnl > 0 ? '+' : ''}${money(lotStats.nativePnl, { currency: lotStats.nativeCurrency })} ${lotStats.nativeCurrency}` : `≈ ${stats.inrPnl > 0 ? '+' : ''}${money(lotStats.inrPnl, settings)}`}
+                                {showInrPrimary ? `${lotStats.nativePnl > 0 ? '+' : ''}${money(lotStats.nativePnl, { currency: lotStats.nativeCurrency })} ${lotStats.nativeCurrency}` : `≈ ${lotStats.inrPnl > 0 ? '+' : ''}${money(lotStats.inrPnl, settings)}`}
                               </div>
                             )}
                           </td>
@@ -5147,6 +5237,7 @@ function Goals({ settings }) {
   const [form, setForm] = useState(null);
   const [contribForm, setContribForm] = useState(null);
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
 
   async function load() {
     setGoals(await api('/goals'));
@@ -5156,13 +5247,16 @@ function Goals({ settings }) {
 
   async function save(e) {
     e.preventDefault();
+    if (saving) return;
     setError('');
+    setSaving(true);
     try {
       if (form.id) await api(`/goals/${form.id}`, { method: 'PUT', body: JSON.stringify(form) });
       else await api('/goals', { method: 'POST', body: JSON.stringify(form) });
       setForm(null);
       load();
     } catch (err) { setError(err.message); }
+    finally { setSaving(false); }
   }
 
   async function del(id) {
@@ -5174,9 +5268,19 @@ function Goals({ settings }) {
 
   async function contribute(e) {
     e.preventDefault();
-    await api(`/goals/${contribForm.goal_id}/contribute`, { method: 'POST', body: JSON.stringify(contribForm) });
-    setContribForm(null);
-    load();
+    if (saving) return;
+    setError('');
+    setSaving(true);
+    try {
+      await api(`/goals/${contribForm.goal_id}/contribute`, { method: 'POST', body: JSON.stringify(contribForm) });
+      setContribForm(null);
+      load();
+    } catch (err) {
+      setError(err.message);
+      showToast(err.message || 'Contribution failed', 'error');
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -5191,7 +5295,7 @@ function Goals({ settings }) {
 
       <div className="goals-grid">
         {goals.length === 0 ? <p className="muted">No goals yet. Create one to start tracking!</p> : goals.map(g => {
-          const pct = Math.min(100, Math.round(((g.current_amount || 0) / g.target_amount) * 100));
+          const pct = Number(g.target_amount) > 0 ? Math.min(100, Math.round(((g.current_amount || 0) / g.target_amount) * 100)) : 0;
           return (
             <div key={g.id} className="goal-card card">
               <div className="goal-head">
@@ -5283,6 +5387,7 @@ function Subscriptions({ settings, categories }) {
   const [subs, setSubs] = useState([]);
   const [form, setForm] = useState(null);
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [pageSize, setPageSize] = useState(() => {
@@ -5331,13 +5436,16 @@ function Subscriptions({ settings, categories }) {
 
   async function save(e) {
     e.preventDefault();
+    if (saving) return;
     setError('');
+    setSaving(true);
     try {
       if (form.id) await api(`/subscriptions/${form.id}`, { method: 'PUT', body: JSON.stringify(form) });
       else await api('/subscriptions', { method: 'POST', body: JSON.stringify(form) });
       setForm(null);
       load();
     } catch (err) { setError(err.message); }
+    finally { setSaving(false); }
   }
 
   async function del(id) {
@@ -5365,7 +5473,7 @@ function Subscriptions({ settings, categories }) {
         </div>
         <button
           className="header-action-btn"
-          onClick={() => setForm({ name: '', amount: '', category: categories.expense?.[0] || '', frequency: 'monthly', next_due_date: new Date().toISOString().split('T')[0] })}
+          onClick={() => setForm({ name: '', amount: '', category: categories.expense?.[0] || '', frequency: 'monthly', next_due_date: getLocalDateStr() })}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
             <line x1="12" y1="5" x2="12" y2="19"></line>
@@ -5536,13 +5644,18 @@ function ForecastManager({ settings }) {
 
   useEffect(() => {
     setLoading(true);
-    Promise.all([api('/assets'), api('/liabilities'), api('/cashflow')])
-      .then(([assets, liabilities, cashflow]) => {
+    Promise.all([api('/assets'), api('/liabilities'), api('/investments'), api('/insurance'), api('/cashflow')])
+      .then(([assets, liabilities, investments, insurance, cashflow]) => {
         const assetsList = Array.isArray(assets) ? assets : [];
         const liabilitiesList = Array.isArray(liabilities) ? liabilities : [];
+        const investmentsList = Array.isArray(investments) ? investments : [];
+        const insuranceList = Array.isArray(insurance) ? insurance : [];
         const cashflowList = Array.isArray(cashflow) ? cashflow : [];
 
-        const tAssets = assetsList.reduce((sum, a) => sum + convertValue(a.current_value, a.currency, settings), 0);
+        const dAssets = assetsList.reduce((sum, a) => sum + convertValue(a.current_value, a.currency, settings), 0);
+        const invValue = investmentsList.reduce((sum, inv) => sum + investmentCurrentValue(inv, settings), 0);
+        const insValue = insuranceList.reduce((sum, ins) => sum + (ins.status === 'active' ? Number(ins.cash_value || 0) : 0), 0);
+        const tAssets = dAssets + invValue + insValue;
         const tLiab = liabilitiesList.reduce((sum, l) => sum + convertValue(l.current_value, l.currency, settings), 0);
         const currentNW = tAssets - tLiab;
 
@@ -5551,19 +5664,23 @@ function ForecastManager({ settings }) {
         setNetWorth(currentNW);
         setCustomStartNw(currentNW);
 
-        // Estimate monthly cashflow
-        const incomeTotal = cashflowList.filter(c => c.type === 'income').reduce((s, c) => s + Number(c.amount || 0), 0);
-        const expenseTotal = cashflowList.filter(c => c.type === 'expense').reduce((s, c) => s + Number(c.amount || 0), 0);
+        const monthSet = new Set();
+        cashflowList.forEach(c => {
+          if (typeof c.date === 'string' && c.date.length >= 7) monthSet.add(c.date.slice(0, 7));
+        });
+        const monthCount = Math.max(1, monthSet.size);
 
-        // Calibrate sensible baselines: use actual if non-trivial, else realistic household defaults
-        const avgMonthlyExp = expenseTotal >= 5000 ? Math.round(expenseTotal / 12) : 50000;
-        const avgMonthlyInc = incomeTotal >= 5000 ? Math.round(incomeTotal / 12) : 75000;
+        const incomeTotal = cashflowList.filter(c => c.type === 'income').reduce((s, c) => s + convertValue(c.amount, c.currency, settings), 0);
+        const expenseTotal = cashflowList.filter(c => c.type === 'expense').reduce((s, c) => s + convertValue(c.amount, c.currency, settings), 0);
+
+        const avgMonthlyExp = expenseTotal > 0 ? Math.round(expenseTotal / monthCount) : 50000;
+        const avgMonthlyInc = incomeTotal > 0 ? Math.round(incomeTotal / monthCount) : 75000;
         const netMonthlySurplus = Math.max(0, avgMonthlyInc - avgMonthlyExp);
 
         setMonthlyExpenses(avgMonthlyExp);
         setRetMonthlyExpense(avgMonthlyExp);
 
-        if (netMonthlySurplus >= 5000) {
+        if (netMonthlySurplus >= 1000) {
           setMonthlySavings(netMonthlySurplus);
           setCurrentContribution(netMonthlySurplus);
         } else {
@@ -5572,7 +5689,6 @@ function ForecastManager({ settings }) {
         }
 
         if (currentNW > 0) {
-          // Default target is a meaningful milestone higher than current NW
           const nextTarget = Math.max(10000000, Math.ceil((currentNW * 1.5) / 1000000) * 1000000);
           setTargetAmount(nextTarget);
         }
@@ -5581,7 +5697,7 @@ function ForecastManager({ settings }) {
         console.error('Error fetching data for Forecast:', err);
       })
       .finally(() => setLoading(false));
-  }, []);
+  }, [settings?.currency, settings?.exchange_rates]);
 
   // Base starting Net Worth
   const startVal = isCustomStartNw ? Number(customStartNw || 0) : Number(netWorth || 0);
@@ -6446,7 +6562,7 @@ const Projections = ForecastManager;
 
 function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
   const [amount, setAmount] = useState(liability.minimum_payment || '');
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(getLocalDateStr());
   const [syncCashflow, setSyncCashflow] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -6542,7 +6658,7 @@ function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
 function ForecloseModal({ liability, settings, onCancel, onConfirm }) {
   const [amount, setAmount] = useState(liability.current_value || '');
   const [charges, setCharges] = useState(0);
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(getLocalDateStr());
   const [syncCashflow, setSyncCashflow] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -6650,13 +6766,17 @@ function DebtPlanner({ settings, categories }) {
   }, []);
 
   const calculatePayoff = () => {
-    let debts = liabilities.map(l => ({ 
-      id: l.id,
-      name: l.name, 
-      balance: Number(l.current_value) || 0, 
-      rate: Number(l.interest_rate) || 0, 
-      minPayment: Number(l.minimum_payment) || (Number(l.current_value) * 0.02) 
-    }));
+    let debts = liabilities.map(l => {
+      const convertedBal = convertValue(l.current_value, l.currency, settings);
+      const convertedMin = l.minimum_payment ? convertValue(l.minimum_payment, l.currency, settings) : (convertedBal * 0.02);
+      return {
+        id: l.id,
+        name: l.name,
+        balance: convertedBal,
+        rate: Number(l.interest_rate) || 0,
+        minPayment: convertedMin
+      };
+    });
 
     if (strategy === 'snowball') debts.sort((a, b) => a.balance - b.balance);
     else debts.sort((a, b) => b.rate - a.rate);
@@ -6752,7 +6872,7 @@ function DebtPlanner({ settings, categories }) {
             <span>Active Loans & EMI Schedule</span>
             <span style={{ fontSize: '12px', background: '#334155', color: '#94a3b8', padding: '2px 8px', borderRadius: '12px' }}>{liabilities.length} active</span>
           </h3>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(350px, 1fr))', gap: '18px' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))', gap: '18px' }}>
             {liabilities.map(debt => (
               <div key={debt.id} className="card" style={{ padding: '20px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', border: '1px solid #334155' }}>
                 <div>
@@ -6951,7 +7071,7 @@ function DebtPlanner({ settings, categories }) {
 
 
 // ─── ACCOUNT STATEMENT / PASSBOOK MODAL ───────────────────────────────────────
-function AccountStatementModal({ asset, settings, onClose }) {
+function AccountStatementModal({ asset, settings, categories, onClose }) {
   const [statement, setStatement] = useState(null);
   const [allAssets, setAllAssets] = useState([]);
   const [editingTx, setEditingTx] = useState(null);
@@ -7101,6 +7221,7 @@ function AccountStatementModal({ asset, settings, onClose }) {
           <TransactionModal
             initial={editingTx}
             assets={allAssets}
+            categories={categories}
             settings={settings}
             onCancel={() => setEditingTx(null)}
             onSave={async (form) => {
@@ -7127,7 +7248,7 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
     amount: '',
     category: '',
     description: '',
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalDateStr(),
     account_id: '',
     to_account_id: '',
     adjust_balance: true,
@@ -7162,7 +7283,7 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
         amount: initial.amount ?? '',
         category: initial.category || '',
         description: initial.description || '',
-        date: initial.date ? String(initial.date).slice(0, 10) : new Date().toISOString().split('T')[0],
+        date: initial.date ? String(initial.date).slice(0, 10) : getLocalDateStr(),
         account_id: initial.account_id ?? '',
         to_account_id: initial.to_account_id ?? '',
         adjust_balance: initial.adjust_balance !== 0,
@@ -7174,7 +7295,7 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
         amount: '',
         category: '',
         description: '',
-        date: new Date().toISOString().split('T')[0],
+        date: getLocalDateStr(),
         account_id: '',
         to_account_id: '',
         adjust_balance: true
@@ -7184,6 +7305,7 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     setError('');
     const amt = Number(form.amount);
     if (!amt || amt <= 0) {
@@ -7192,88 +7314,93 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
     }
 
     let sourceId = form.account_id;
-    let destId = form.to_account_id;
+    let destId = txType === 'transfer' ? form.to_account_id : '';
 
-    // Handle new source account creation
-    if (sourceId === '__new__') {
-      if (!newSourceName.trim()) {
-        setError('Please enter a name for the new source account');
-        return;
-      }
-      try {
-        const created = await api('/assets', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: newSourceName.trim(),
-            category: newSourceCategory || 'Bank Accounts',
-            current_value: 0,
-            currency: settings.currency || 'INR'
-          })
-        });
-        sourceId = created?.id;
-        if (!sourceId) {
-          const fresh = await api('/assets');
-          const found = (fresh || []).find(a => a.name === newSourceName.trim());
-          if (found) sourceId = found.id;
-        }
-      } catch (err) {
-        setError('Failed to create new source account: ' + err.message);
-        return;
-      }
+    if (sourceId === '__new__' && !newSourceName.trim()) {
+      setError('Please enter a name for the new source account');
+      return;
     }
-
-    // Handle new destination account creation (e.g. Stock Broker Account)
-    if (destId === '__new__') {
-      if (!newDestName.trim()) {
-        setError('Please enter a name for the new destination account / broker');
-        return;
-      }
-      try {
-        const created = await api('/assets', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: newDestName.trim(),
-            category: newDestCategory || 'Trading / Brokerage Account',
-            current_value: 0,
-            currency: settings.currency || 'INR'
-          })
-        });
-        destId = created?.id;
-        if (!destId) {
-          const fresh = await api('/assets');
-          const found = (fresh || []).find(a => a.name === newDestName.trim());
-          if (found) destId = found.id;
-        }
-      } catch (err) {
-        setError('Failed to create new destination account: ' + err.message);
-        return;
-      }
+    if (txType === 'transfer' && destId === '__new__' && !newDestName.trim()) {
+      setError('Please enter a name for the new destination account / broker');
+      return;
     }
-
-    if (txType === 'transfer') {
-      if (!sourceId || !destId) {
-        setError('Please select both Source (From) and Destination (To) accounts');
-        return;
-      }
-      if (Number(sourceId) === Number(destId)) {
-        setError('Source and Destination accounts cannot be the same');
-        return;
-      }
-    }
-
-    const finalCategory = isCustomCat && customCatInput.trim()
-      ? customCatInput.trim()
-      : (form.category || (txType === 'transfer' ? 'Transfer' : (txType === 'income' ? 'Salary' : 'Other')));
 
     setSaving(true);
     try {
+      // Handle new source account creation
+      if (sourceId === '__new__') {
+        try {
+          const created = await api('/assets', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: newSourceName.trim(),
+              category: newSourceCategory || 'Bank Accounts',
+              current_value: 0,
+              currency: settings.currency || 'INR'
+            })
+          });
+          sourceId = created?.id;
+          if (!sourceId) {
+            const fresh = await api('/assets');
+            const found = (fresh || []).find(a => a.name === newSourceName.trim());
+            if (found) sourceId = found.id;
+          }
+        } catch (err) {
+          setError('Failed to create new source account: ' + err.message);
+          setSaving(false);
+          return;
+        }
+      }
+
+      // Handle new destination account creation (e.g. Stock Broker Account)
+      if (txType === 'transfer' && destId === '__new__') {
+        try {
+          const created = await api('/assets', {
+            method: 'POST',
+            body: JSON.stringify({
+              name: newDestName.trim(),
+              category: newDestCategory || 'Trading / Brokerage Account',
+              current_value: 0,
+              currency: settings.currency || 'INR'
+            })
+          });
+          destId = created?.id;
+          if (!destId) {
+            const fresh = await api('/assets');
+            const found = (fresh || []).find(a => a.name === newDestName.trim());
+            if (found) destId = found.id;
+          }
+        } catch (err) {
+          setError('Failed to create new destination account: ' + err.message);
+          setSaving(false);
+          return;
+        }
+      }
+
+      if (txType === 'transfer') {
+        if (!sourceId || !destId) {
+          setError('Please select both Source (From) and Destination (To) accounts');
+          setSaving(false);
+          return;
+        }
+        if (Number(sourceId) === Number(destId)) {
+          setError('Source and Destination accounts cannot be the same');
+          setSaving(false);
+          return;
+        }
+      }
+
+      const finalCategory = isCustomCat && customCatInput.trim()
+        ? customCatInput.trim()
+        : (form.category || (txType === 'transfer' ? 'Transfer' : (txType === 'income' ? 'Salary' : 'Other')));
+
       await onSave({
         ...form,
         type: txType,
         amount: amt,
         category: finalCategory,
         account_id: sourceId ? Number(sourceId) : null,
-        to_account_id: destId ? Number(destId) : null,
+        to_account_id: txType === 'transfer' && destId ? Number(destId) : null,
         adjust_balance: form.adjust_balance ? 1 : 0
       });
     } catch (err) {
@@ -7310,7 +7437,15 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
               color: txType === 'expense' ? '#fff' : '#94a3b8',
               background: txType === 'expense' ? 'linear-gradient(135deg, #ef4444, #b91c1c)' : 'transparent'
             }}
-            onClick={() => { setTxType('expense'); if (form.category === 'Transfer') setForm({ ...form, category: '' }); }}
+            onClick={() => {
+              setTxType('expense');
+              const expCats = categories?.expense || [];
+              setForm(prev => ({
+                ...prev,
+                to_account_id: '',
+                category: prev.category === 'Transfer' || (prev.category && !expCats.includes(prev.category) && (categories?.income || []).includes(prev.category)) ? '' : prev.category
+              }));
+            }}
           >
             💸 Expense
           </button>
@@ -7323,7 +7458,15 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
               color: txType === 'income' ? '#fff' : '#94a3b8',
               background: txType === 'income' ? 'linear-gradient(135deg, #10b981, #059669)' : 'transparent'
             }}
-            onClick={() => { setTxType('income'); if (form.category === 'Transfer') setForm({ ...form, category: '' }); }}
+            onClick={() => {
+              setTxType('income');
+              const incCats = categories?.income || [];
+              setForm(prev => ({
+                ...prev,
+                to_account_id: '',
+                category: prev.category === 'Transfer' || (prev.category && !incCats.includes(prev.category) && (categories?.expense || []).includes(prev.category)) ? '' : prev.category
+              }));
+            }}
           >
             💰 Income
           </button>
@@ -7336,7 +7479,7 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
               color: txType === 'transfer' ? '#fff' : '#94a3b8',
               background: txType === 'transfer' ? 'linear-gradient(135deg, #0284c7, #0369a1)' : 'transparent'
             }}
-            onClick={() => { setTxType('transfer'); setForm({ ...form, category: 'Transfer' }); }}
+            onClick={() => { setTxType('transfer'); setForm(prev => ({ ...prev, category: 'Transfer' })); }}
           >
             ⇄ Transfer
           </button>
@@ -7630,7 +7773,7 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
     return new Date(y, m - 1, 1).toLocaleString('default', { month: 'short', year: 'numeric' });
   };
 
-  const currentMonthKey = new Date().toISOString().slice(0, 7);
+  const currentMonthKey = getLocalDateStr().slice(0, 7);
 
   const availableCategories = useMemo(() => {
     const cats = new Set();
@@ -7783,7 +7926,7 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
 
   const handleSave = async (form) => {
     let res;
-    if (form.id && !String(form.id).startsWith('offline_')) {
+    if (form.id) {
       res = await api(`/cashflow/${form.id}`, { method: 'PUT', body: JSON.stringify(form) });
       setNotification(res?._offlineQueued ? 'Updated offline — will sync automatically when connected!' : 'Transaction updated successfully!');
     } else {
@@ -8285,7 +8428,7 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
 // ─── PAY INSURANCE PREMIUM MODAL ─────────────────────────────────────────────
 function PayPremiumModal({ policy, assets, settings, onCancel, onConfirm }) {
   const [amount, setAmount] = useState(policy.premium_amount || '');
-  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState(getLocalDateStr());
   const [accountId, setAccountId] = useState(policy.account_id || '');
   const [syncCashflow, setSyncCashflow] = useState(true);
   const [paying, setPaying] = useState(false);
@@ -8384,7 +8527,7 @@ function PayPremiumModal({ policy, assets, settings, onCancel, onConfirm }) {
 // ─── INSURANCE POLICY MODAL ──────────────────────────────────────────────────
 function PolicyModal({ initial, assets, settings, onCancel, onSave }) {
   const [form, setForm] = useState(() => {
-    const start_date = initial?.start_date || new Date().toISOString().split('T')[0];
+    const start_date = initial?.start_date || getLocalDateStr();
     const maturity_date = initial?.maturity_date || '';
     const policy_term = initial?.policy_term || calculateInsuranceTerm(start_date, maturity_date) || '';
     return {
@@ -8982,9 +9125,11 @@ function InsurancePortfolio({ settings, categories }) {
       ) : (
         <div className="insurance-cards-grid">
           {paginatedPolicies.map(policy => {
-            const isDueSoon = policy.next_due_date && (() => {
-              const diff = new Date(policy.next_due_date).getTime() - new Date().getTime();
-              return diff >= 0 && diff <= (30 * 24 * 60 * 60 * 1000);
+            const isDueSoon = policy.next_due_date && !['single', 'one_time'].includes((policy.premium_frequency || '').toLowerCase()) && (() => {
+              const due = new Date(`${String(policy.next_due_date).slice(0, 10)}T00:00:00`);
+              const todayLocal = new Date(`${getLocalDateStr()}T00:00:00`);
+              const diff = due.getTime() - todayLocal.getTime();
+              return !isNaN(diff) && diff >= 0 && diff <= (30 * 24 * 60 * 60 * 1000);
             })();
 
             const termStr = policy.policy_term || calculateInsuranceTerm(policy.start_date, policy.maturity_date);
@@ -9235,20 +9380,35 @@ function CsvImporter({ onCancel, onComplete }) {
         const rowObj = {};
         headers.forEach((h, i) => rowObj[h] = row[i]);
         
-        let amount = Number((rowObj[mapping.amount] || '').replace(/[^0-9.-]+/g,""));
+        let rawAmtStr = String(rowObj[mapping.amount] || '').trim();
+        const isParenNegative = /^\(.*\)$/.test(rawAmtStr);
+        let amount = Number(rawAmtStr.replace(/[^0-9.-]+/g, ''));
+        if (isParenNegative && amount > 0) amount = -amount;
         let type = amount < 0 ? 'expense' : 'income';
         amount = Math.abs(amount);
         
-        // Parse dates safely (assume YYYY-MM-DD or DD/MM/YYYY, fallback to today)
-        let d = new Date(rowObj[mapping.date]);
-        let dateStr = isNaN(d) ? new Date().toISOString().slice(0,10) : d.toISOString().slice(0,10);
+        // Parse DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD safely without UTC day shifts
+        const rawDateStr = String(rowObj[mapping.date] || '').trim();
+        let dateStr = getLocalDateStr();
+        if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(rawDateStr)) {
+          const [y, m, d] = rawDateStr.slice(0, 10).split(/[-/]/);
+          dateStr = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+        } else if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}$/.test(rawDateStr)) {
+          const [p1, p2, y] = rawDateStr.split(/[-/]/).map(Number);
+          const day = p2 > 12 ? p2 : p1;
+          const month = p2 > 12 ? p1 : p2;
+          dateStr = `${y}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        } else if (rawDateStr) {
+          const d = new Date(rawDateStr);
+          if (!isNaN(d.getTime())) dateStr = getLocalDateStr(d);
+        }
 
         return {
           date: dateStr,
           description: mapping.description ? rowObj[mapping.description] : 'CSV Import',
           amount: amount,
           type: type,
-          category: type === 'expense' ? 'Misc Expense' : 'Misc Income'
+          category: type === 'expense' ? 'Other' : 'Other'
         };
       }).filter(t => t.amount > 0);
       
@@ -9390,7 +9550,7 @@ class AppErrorBoundary extends React.Component {
 }
 
 function App() {
-  const [user, setUser] = useState(JSON.parse(localStorage.getItem('user') || 'null'));
+  const [user, setUser] = useState(() => safeParseJson(localStorage.getItem('user'), null));
   const [view, setView] = useState('dashboard');
   const [settings, setSettings] = useState({ currency: 'INR', date_format: 'DD/MM/YYYY' });
   const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
@@ -9602,9 +9762,12 @@ const [privacyMode, setPrivacyMode] = useState(() => {
   }, [user?.id]);
 
   function logout() {
+    clearClientCaches();
     localStorage.removeItem('token');
     localStorage.removeItem('user');
     setUser(null);
+    setSettings({ currency: 'INR', date_format: 'DD/MM/YYYY' });
+    setCategories(DEFAULT_CATEGORIES);
     setView('dashboard');
   }
 
@@ -9763,7 +9926,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
 
   const pages = {
     dashboard: <Dashboard settings={s} categories={categories} />,
-    assets: <CrudPage title="Assets" endpoint="/assets" settings={s}
+    assets: <CrudPage key="assets" title="Assets" endpoint="/assets" settings={s}
       fields={[
         { name: 'name', label: 'Name' }, { name: 'category', label: 'Category', type: 'select', options: categories.asset },
         { name: 'current_value', label: 'Current Value', type: 'number' }, 
@@ -9796,7 +9959,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
       ]}
       performance={{ title: 'Asset Growth', type: 'line', series: [{ key: 'total_assets', label: 'Total Assets', color: '#14b8a6', getValue: (r) => Number(r.current_value || 0) }] }}
     />,
-    liabilities: <CrudPage title="Liabilities" endpoint="/liabilities" settings={s}
+    liabilities: <CrudPage key="liabilities" title="Liabilities" endpoint="/liabilities" settings={s}
       fields={[
         { name: 'name', label: 'Name' }, { name: 'category', label: 'Category', type: 'select', options: categories.liability },
         { name: 'current_value', label: 'Current Value', type: 'number' },
@@ -9980,7 +10143,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
         )}
         {pages[view]}
         {showCsvImport && <CsvImporter onCancel={() => setShowCsvImport(false)} onComplete={() => { setShowCsvImport(false); window.location.reload(); }} />}
-        {statementAsset && <AccountStatementModal asset={statementAsset} settings={s} onClose={() => setStatementAsset(null)} />}
+        {statementAsset && <AccountStatementModal asset={statementAsset} settings={s} categories={categories} onClose={() => setStatementAsset(null)} />}
       </main>
       <ToastContainer />
 

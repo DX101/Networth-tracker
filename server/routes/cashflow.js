@@ -1,26 +1,34 @@
 const express = require('express');
 const router = express.Router();
 const { getDb, ensureCashflowColumns } = require('../db');
+const { requireUserId } = require('../middleware/auth');
+const { getUserSettingsAndRates, convertCurrency, getOwnedAsset, parseFiniteNumber } = require('../utils/finance');
 const { takeSnapshot } = require('./snapshots');
 
-// Helper to safely adjust asset balances for a user
-function adjustAssetBalance(db, assetId, delta, userId) {
-  if (!assetId || delta === 0 || isNaN(delta)) return;
-  if (userId) {
-    db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-      .run(Number(delta), assetId, userId);
-  } else {
-    db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ?")
-      .run(Number(delta), assetId);
-  }
+const VALID_TYPES = new Set(['income', 'expense', 'transfer']);
+
+function isValidIsoDate(val) {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim());
+}
+
+// Adjust asset balance, converting base-currency cashflow amount to the asset's currency
+function adjustAssetBalanceConverted(db, assetId, deltaInBaseCurrency, userId, baseCur, rates) {
+  if (!assetId || !deltaInBaseCurrency || Number.isNaN(deltaInBaseCurrency)) return;
+  const asset = db.prepare('SELECT id, currency FROM assets WHERE id = ? AND user_id = ?').get(assetId, userId);
+  if (!asset) return;
+  const assetCur = asset.currency || baseCur;
+  const deltaInAssetCur = convertCurrency(deltaInBaseCurrency, baseCur, assetCur, rates, baseCur);
+  db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+    .run(Number(deltaInAssetCur), assetId, userId);
 }
 
 // GET all cashflow entries with account details
 router.get('/', (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureCashflowColumns(db);
-    const userId = req.user?.id || 1;
     const { type, category, month, year, account_id } = req.query;
 
     let query = `
@@ -28,8 +36,8 @@ router.get('/', (req, res) => {
              a1.name AS account_name, 
              a2.name AS to_account_name 
       FROM cashflow c
-      LEFT JOIN assets a1 ON c.account_id = a1.id
-      LEFT JOIN assets a2 ON c.to_account_id = a2.id
+      LEFT JOIN assets a1 ON c.account_id = a1.id AND a1.user_id = c.user_id
+      LEFT JOIN assets a2 ON c.to_account_id = a2.id AND a2.user_id = c.user_id
       WHERE c.user_id = ?
     `;
     const params = [userId];
@@ -51,24 +59,40 @@ router.get('/', (req, res) => {
   }
 });
 
-// GET single entry
-router.get('/:id', (req, res) => {
+// GET summary for a month (placed before /:id to avoid routing ambiguity)
+router.get('/summary/:year/:month', (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
-    ensureCashflowColumns(db);
-    const userId = req.user?.id || 1;
-    const item = db.prepare(`
-      SELECT c.*, 
-             a1.name AS account_name, 
-             a2.name AS to_account_name 
-      FROM cashflow c
-      LEFT JOIN assets a1 ON c.account_id = a1.id
-      LEFT JOIN assets a2 ON c.to_account_id = a2.id
-      WHERE c.id = ? AND c.user_id = ?
-    `).get(req.params.id, userId);
+    const yNum = Number(req.params.year);
+    const mNum = Number(req.params.month);
+    if (!Number.isInteger(yNum) || !Number.isInteger(mNum) || mNum < 1 || mNum > 12) {
+      return res.status(400).json({ error: 'Valid year and month (1-12) are required' });
+    }
+    const m = String(mNum).padStart(2, '0');
+    const y = String(yNum);
 
-    if (!item) return res.status(404).json({ error: 'Cashflow entry not found' });
-    res.json(item);
+    const income = db.prepare(
+      "SELECT COALESCE(SUM(amount), 0) as total FROM cashflow WHERE type='income' AND strftime('%Y', date)=? AND strftime('%m', date)=? AND user_id=?"
+    ).get(y, m, userId);
+
+    const expenses = db.prepare(
+      "SELECT COALESCE(SUM(amount), 0) as total FROM cashflow WHERE type='expense' AND strftime('%Y', date)=? AND strftime('%m', date)=? AND user_id=?"
+    ).get(y, m, userId);
+
+    const transfers = db.prepare(
+      "SELECT COALESCE(SUM(amount), 0) as total FROM cashflow WHERE type='transfer' AND strftime('%Y', date)=? AND strftime('%m', date)=? AND user_id=?"
+    ).get(y, m, userId);
+
+    res.json({
+      year: yNum, month: mNum,
+      total_income: income.total,
+      total_expenses: expenses.total,
+      total_transfers: transfers.total,
+      net_cashflow: income.total - expenses.total,
+      savings_rate: income.total > 0 ? ((income.total - expenses.total) / income.total * 100) : 0
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -77,9 +101,10 @@ router.get('/:id', (req, res) => {
 // GET account statement / passbook
 router.get('/account/:id/statement', (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureCashflowColumns(db);
-    const userId = req.user?.id || 1;
     const assetId = req.params.id;
 
     const account = db.prepare('SELECT * FROM assets WHERE id = ? AND user_id = ?').get(assetId, userId);
@@ -90,8 +115,8 @@ router.get('/account/:id/statement', (req, res) => {
              a1.name AS account_name, 
              a2.name AS to_account_name 
       FROM cashflow c
-      LEFT JOIN assets a1 ON c.account_id = a1.id
-      LEFT JOIN assets a2 ON c.to_account_id = a2.id
+      LEFT JOIN assets a1 ON c.account_id = a1.id AND a1.user_id = c.user_id
+      LEFT JOIN assets a2 ON c.to_account_id = a2.id AND a2.user_id = c.user_id
       WHERE (c.account_id = ? OR c.to_account_id = ?) AND c.user_id = ?
       ORDER BY c.date ASC, c.id ASC
     `).all(assetId, assetId, userId);
@@ -140,52 +165,93 @@ router.get('/account/:id/statement', (req, res) => {
   }
 });
 
+// GET single entry
+router.get('/:id', (req, res) => {
+  try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
+    const db = getDb();
+    ensureCashflowColumns(db);
+    const item = db.prepare(`
+      SELECT c.*, 
+             a1.name AS account_name, 
+             a2.name AS to_account_name 
+      FROM cashflow c
+      LEFT JOIN assets a1 ON c.account_id = a1.id AND a1.user_id = c.user_id
+      LEFT JOIN assets a2 ON c.to_account_id = a2.id AND a2.user_id = c.user_id
+      WHERE c.id = ? AND c.user_id = ?
+    `).get(req.params.id, userId);
+
+    if (!item) return res.status(404).json({ error: 'Cashflow entry not found' });
+    res.json(item);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // POST create
 router.post('/', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureCashflowColumns(db);
-    const userId = req.user?.id || 1;
     const {
       type, amount, category, date, description,
       is_recurring, frequency, account_id, to_account_id, adjust_balance
     } = req.body;
 
-    if (!type || !['income', 'expense', 'transfer'].includes(type)) {
+    if (!type || !VALID_TYPES.has(type)) {
       return res.status(400).json({ error: 'Valid cashflow type (income, expense, transfer) is required' });
     }
 
-    const amt = Number(amount) || 0;
-    if (amt <= 0) return res.status(400).json({ error: 'Amount must be greater than 0' });
+    const amt = parseFiniteNumber(amount);
+    if (amt === null || Number.isNaN(amt) || amt <= 0) {
+      return res.status(400).json({ error: 'Amount must be a positive number' });
+    }
 
-    let cat = category ? String(category).trim() : '';
+    let cat = typeof category === 'string' ? category.trim() : '';
     if (type === 'transfer' && !cat) cat = 'Transfer';
     if (!cat) return res.status(400).json({ error: 'Category is required' });
 
     const shouldAdjust = adjust_balance !== false && adjust_balance !== 0 && adjust_balance !== '0';
 
+    let srcAsset = null;
+    let dstAsset = null;
+    if (account_id !== undefined && account_id !== null && account_id !== '') {
+      srcAsset = getOwnedAsset(db, account_id, userId);
+      if (!srcAsset) return res.status(404).json({ error: 'Selected account not found' });
+    }
+    if (to_account_id !== undefined && to_account_id !== null && to_account_id !== '') {
+      dstAsset = getOwnedAsset(db, to_account_id, userId);
+      if (!dstAsset) return res.status(404).json({ error: 'Selected destination account not found' });
+    }
+
     if (type === 'transfer') {
-      if (!account_id || !to_account_id) {
+      if (!srcAsset || !dstAsset) {
         return res.status(400).json({ error: 'Both Source and Destination accounts are required for a transfer' });
       }
-      if (Number(account_id) === Number(to_account_id)) {
+      if (Number(srcAsset.id) === Number(dstAsset.id)) {
         return res.status(400).json({ error: 'Source and Destination accounts cannot be the same' });
       }
     }
 
+    const txDate = isValidIsoDate(date) ? String(date).trim() : new Date().toISOString().slice(0, 10);
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
+
     const runInsert = db.transaction(() => {
       if (type === 'transfer') {
         if (shouldAdjust) {
-          adjustAssetBalance(db, account_id, -amt, userId);
-          adjustAssetBalance(db, to_account_id, amt, userId);
+          adjustAssetBalanceConverted(db, srcAsset.id, -amt, userId, baseCur, rates);
+          adjustAssetBalanceConverted(db, dstAsset.id, amt, userId, baseCur, rates);
         }
       } else if (type === 'expense') {
-        if (account_id && shouldAdjust) {
-          adjustAssetBalance(db, account_id, -amt, userId);
+        if (srcAsset && shouldAdjust) {
+          adjustAssetBalanceConverted(db, srcAsset.id, -amt, userId, baseCur, rates);
         }
       } else if (type === 'income') {
-        if (account_id && shouldAdjust) {
-          adjustAssetBalance(db, account_id, amt, userId);
+        if (srcAsset && shouldAdjust) {
+          adjustAssetBalanceConverted(db, srcAsset.id, amt, userId, baseCur, rates);
         }
       }
 
@@ -197,10 +263,10 @@ router.post('/', async (req, res) => {
       `);
 
       return stmt.run(
-        type, amt, cat, date || new Date().toISOString().split('T')[0],
-        description || '', is_recurring ? 1 : 0, frequency || null,
-        account_id ? Number(account_id) : null,
-        to_account_id ? Number(to_account_id) : null,
+        type, amt, cat, txDate,
+        description ? String(description) : '', is_recurring ? 1 : 0, frequency || null,
+        srcAsset ? srcAsset.id : null,
+        type === 'transfer' && dstAsset ? dstAsset.id : null,
         shouldAdjust ? 1 : 0,
         userId
       );
@@ -215,8 +281,8 @@ router.post('/', async (req, res) => {
              a1.name AS account_name, 
              a2.name AS to_account_name 
       FROM cashflow c
-      LEFT JOIN assets a1 ON c.account_id = a1.id
-      LEFT JOIN assets a2 ON c.to_account_id = a2.id
+      LEFT JOIN assets a1 ON c.account_id = a1.id AND a1.user_id = c.user_id
+      LEFT JOIN assets a2 ON c.to_account_id = a2.id AND a2.user_id = c.user_id
       WHERE c.id = ? AND c.user_id = ?
     `).get(result.lastInsertRowid, userId);
 
@@ -226,32 +292,46 @@ router.post('/', async (req, res) => {
   }
 });
 
-// Bulk Import Cashflow
+// Bulk Import Cashflow (atomic transaction)
 router.post('/bulk', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureCashflowColumns(db);
-    const userId = req.user?.id || 1;
     const { transactions } = req.body;
     if (!Array.isArray(transactions) || transactions.length === 0) {
       return res.status(400).json({ error: 'transactions must be a non-empty array' });
     }
-    const insert = db.prepare(`
-      INSERT INTO cashflow (type, amount, category, date, description, account_id, to_account_id, adjust_balance, user_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
 
-    for (const tx of transactions) {
-      const type = tx.type && ['income', 'expense', 'transfer'].includes(tx.type) ? tx.type : 'expense';
-      const amt = Number(tx.amount) || 0;
-      insert.run(
-        type, amt, tx.category || 'General', tx.date || new Date().toISOString().split('T')[0],
-        tx.description || '', tx.account_id || null, tx.to_account_id || null, 0, userId
-      );
+    const ownedIds = new Set(db.prepare('SELECT id FROM assets WHERE user_id = ?').all(userId).map(r => Number(r.id)));
+    const normalized = [];
+    for (let i = 0; i < transactions.length; i++) {
+      const tx = transactions[i] || {};
+      const type = tx.type && VALID_TYPES.has(tx.type) ? tx.type : 'expense';
+      const amt = parseFiniteNumber(tx.amount);
+      if (amt === null || Number.isNaN(amt) || amt <= 0) {
+        return res.status(400).json({ error: `Row ${i + 1}: amount must be a positive number` });
+      }
+      const cat = typeof tx.category === 'string' && tx.category.trim() ? tx.category.trim() : (type === 'transfer' ? 'Transfer' : 'Other');
+      const txDate = isValidIsoDate(tx.date) ? String(tx.date).trim() : new Date().toISOString().slice(0, 10);
+      const accId = tx.account_id && ownedIds.has(Number(tx.account_id)) ? Number(tx.account_id) : null;
+      const toAccId = tx.to_account_id && ownedIds.has(Number(tx.to_account_id)) ? Number(tx.to_account_id) : null;
+      normalized.push({ type, amt, cat, txDate, description: tx.description ? String(tx.description) : '', accId, toAccId });
     }
 
+    db.transaction(() => {
+      const insert = db.prepare(`
+        INSERT INTO cashflow (type, amount, category, date, description, account_id, to_account_id, adjust_balance, user_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+      `);
+      for (const row of normalized) {
+        insert.run(row.type, row.amt, row.cat, row.txDate, row.description, row.accId, row.toAccId, userId);
+      }
+    })();
+
     await takeSnapshot(userId);
-    res.json({ success: true, count: transactions.length });
+    res.json({ success: true, count: normalized.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -260,9 +340,10 @@ router.post('/bulk', async (req, res) => {
 // PUT update
 router.put('/:id', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureCashflowColumns(db);
-    const userId = req.user?.id || 1;
     const existing = db.prepare('SELECT * FROM cashflow WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!existing) return res.status(404).json({ error: 'Cashflow entry not found' });
 
@@ -272,35 +353,81 @@ router.put('/:id', async (req, res) => {
     } = req.body;
 
     const newType = type !== undefined ? type : existing.type;
-    const newAmount = amount !== undefined ? Number(amount) : Number(existing.amount);
-    const newCat = category !== undefined ? (category ? String(category).trim() : 'Transfer') : existing.category;
-    const newAccountId = account_id !== undefined ? (account_id ? Number(account_id) : null) : existing.account_id;
-    const newToAccountId = to_account_id !== undefined ? (to_account_id ? Number(to_account_id) : null) : existing.to_account_id;
+    if (!VALID_TYPES.has(newType)) {
+      return res.status(400).json({ error: 'Valid cashflow type (income, expense, transfer) is required' });
+    }
+
+    const newAmount = amount !== undefined ? parseFiniteNumber(amount) : Number(existing.amount);
+    if (newAmount === null || Number.isNaN(newAmount) || newAmount <= 0) {
+      return res.status(400).json({ error: 'Amount must be a positive number' });
+    }
+
+    const newCat = category !== undefined
+      ? (typeof category === 'string' && category.trim() ? category.trim() : (newType === 'transfer' ? 'Transfer' : ''))
+      : existing.category;
+    if (!newCat) return res.status(400).json({ error: 'Category cannot be empty' });
+
+    let newAccountId = existing.account_id;
+    if (account_id !== undefined) {
+      if (account_id === null || account_id === '') {
+        newAccountId = null;
+      } else {
+        const owned = getOwnedAsset(db, account_id, userId);
+        if (!owned) return res.status(404).json({ error: 'Selected account not found' });
+        newAccountId = owned.id;
+      }
+    }
+
+    let newToAccountId = existing.to_account_id;
+    if (to_account_id !== undefined) {
+      if (to_account_id === null || to_account_id === '') {
+        newToAccountId = null;
+      } else {
+        const owned = getOwnedAsset(db, to_account_id, userId);
+        if (!owned) return res.status(404).json({ error: 'Selected destination account not found' });
+        newToAccountId = owned.id;
+      }
+    }
+    if (newType !== 'transfer') {
+      newToAccountId = null;
+    } else {
+      if (!newAccountId || !newToAccountId) {
+        return res.status(400).json({ error: 'Both Source and Destination accounts are required for a transfer' });
+      }
+      if (Number(newAccountId) === Number(newToAccountId)) {
+        return res.status(400).json({ error: 'Source and Destination accounts cannot be the same' });
+      }
+    }
+
+    const newDate = date !== undefined ? (isValidIsoDate(date) ? String(date).trim() : null) : existing.date;
+    if (!newDate) return res.status(400).json({ error: 'Valid YYYY-MM-DD date is required' });
+
     const newAdjustBalance = adjust_balance !== undefined ? (adjust_balance ? 1 : 0) : existing.adjust_balance;
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
 
     const runUpdate = db.transaction(() => {
       // 1. Revert previous asset adjustment
       if (existing.adjust_balance) {
         const oldAmt = Number(existing.amount) || 0;
         if (existing.type === 'expense' && existing.account_id) {
-          adjustAssetBalance(db, existing.account_id, oldAmt, userId);
+          adjustAssetBalanceConverted(db, existing.account_id, oldAmt, userId, baseCur, rates);
         } else if (existing.type === 'income' && existing.account_id) {
-          adjustAssetBalance(db, existing.account_id, -oldAmt, userId);
+          adjustAssetBalanceConverted(db, existing.account_id, -oldAmt, userId, baseCur, rates);
         } else if (existing.type === 'transfer' && existing.account_id && existing.to_account_id) {
-          adjustAssetBalance(db, existing.account_id, oldAmt, userId);
-          adjustAssetBalance(db, existing.to_account_id, -oldAmt, userId);
+          adjustAssetBalanceConverted(db, existing.account_id, oldAmt, userId, baseCur, rates);
+          adjustAssetBalanceConverted(db, existing.to_account_id, -oldAmt, userId, baseCur, rates);
         }
       }
 
       // 2. Apply new asset adjustment
       if (newAdjustBalance) {
         if (newType === 'expense' && newAccountId) {
-          adjustAssetBalance(db, newAccountId, -newAmount, userId);
+          adjustAssetBalanceConverted(db, newAccountId, -newAmount, userId, baseCur, rates);
         } else if (newType === 'income' && newAccountId) {
-          adjustAssetBalance(db, newAccountId, newAmount, userId);
+          adjustAssetBalanceConverted(db, newAccountId, newAmount, userId, baseCur, rates);
         } else if (newType === 'transfer' && newAccountId && newToAccountId) {
-          adjustAssetBalance(db, newAccountId, -newAmount, userId);
-          adjustAssetBalance(db, newToAccountId, newAmount, userId);
+          adjustAssetBalanceConverted(db, newAccountId, -newAmount, userId, baseCur, rates);
+          adjustAssetBalanceConverted(db, newToAccountId, newAmount, userId, baseCur, rates);
         }
       }
 
@@ -314,10 +441,10 @@ router.put('/:id', async (req, res) => {
       `);
 
       stmt.run(
-        newType, newAmount, newCat, date ?? existing.date,
-        description ?? existing.description,
+        newType, newAmount, newCat, newDate,
+        description !== undefined ? String(description ?? '') : existing.description,
         is_recurring !== undefined ? (is_recurring ? 1 : 0) : existing.is_recurring,
-        frequency !== undefined ? frequency : existing.frequency,
+        frequency !== undefined ? (frequency || null) : existing.frequency,
         newAccountId, newToAccountId, newAdjustBalance,
         req.params.id,
         userId
@@ -333,8 +460,8 @@ router.put('/:id', async (req, res) => {
              a1.name AS account_name, 
              a2.name AS to_account_name 
       FROM cashflow c
-      LEFT JOIN assets a1 ON c.account_id = a1.id
-      LEFT JOIN assets a2 ON c.to_account_id = a2.id
+      LEFT JOIN assets a1 ON c.account_id = a1.id AND a1.user_id = c.user_id
+      LEFT JOIN assets a2 ON c.to_account_id = a2.id AND a2.user_id = c.user_id
       WHERE c.id = ? AND c.user_id = ?
     `).get(req.params.id, userId);
 
@@ -347,23 +474,24 @@ router.put('/:id', async (req, res) => {
 // DELETE
 router.delete('/:id', async (req, res) => {
   try {
+    const userId = requireUserId(req, res);
+    if (!userId) return;
     const db = getDb();
     ensureCashflowColumns(db);
-    const userId = req.user?.id || 1;
     const existing = db.prepare('SELECT * FROM cashflow WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!existing) return res.status(404).json({ error: 'Cashflow entry not found' });
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
 
     const runDelete = db.transaction(() => {
-      // Revert balance adjustment if was applied
       if (existing.adjust_balance) {
         const amt = Number(existing.amount) || 0;
         if (existing.type === 'expense' && existing.account_id) {
-          adjustAssetBalance(db, existing.account_id, amt, userId);
+          adjustAssetBalanceConverted(db, existing.account_id, amt, userId, baseCur, rates);
         } else if (existing.type === 'income' && existing.account_id) {
-          adjustAssetBalance(db, existing.account_id, -amt, userId);
+          adjustAssetBalanceConverted(db, existing.account_id, -amt, userId, baseCur, rates);
         } else if (existing.type === 'transfer' && existing.account_id && existing.to_account_id) {
-          adjustAssetBalance(db, existing.account_id, amt, userId);
-          adjustAssetBalance(db, existing.to_account_id, -amt, userId);
+          adjustAssetBalanceConverted(db, existing.account_id, amt, userId, baseCur, rates);
+          adjustAssetBalanceConverted(db, existing.to_account_id, -amt, userId, baseCur, rates);
         }
       }
 
@@ -373,39 +501,6 @@ router.delete('/:id', async (req, res) => {
     runDelete();
     await takeSnapshot(userId);
     res.json({ message: 'Cashflow entry deleted and balance reversed' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// GET summary for a month
-router.get('/summary/:year/:month', (req, res) => {
-  try {
-    const db = getDb();
-    const userId = req.user?.id || 1;
-    const { year, month } = req.params;
-    const m = String(month).padStart(2, '0');
-
-    const income = db.prepare(
-      "SELECT COALESCE(SUM(amount), 0) as total FROM cashflow WHERE type='income' AND strftime('%Y', date)=? AND strftime('%m', date)=? AND user_id=?"
-    ).get(String(year), m, userId);
-
-    const expenses = db.prepare(
-      "SELECT COALESCE(SUM(amount), 0) as total FROM cashflow WHERE type='expense' AND strftime('%Y', date)=? AND strftime('%m', date)=? AND user_id=?"
-    ).get(String(year), m, userId);
-
-    const transfers = db.prepare(
-      "SELECT COALESCE(SUM(amount), 0) as total FROM cashflow WHERE type='transfer' AND strftime('%Y', date)=? AND strftime('%m', date)=? AND user_id=?"
-    ).get(String(year), m, userId);
-
-    res.json({
-      year: Number(year), month: Number(month),
-      total_income: income.total,
-      total_expenses: expenses.total,
-      total_transfers: transfers.total,
-      net_cashflow: income.total - expenses.total,
-      savings_rate: income.total > 0 ? ((income.total - expenses.total) / income.total * 100) : 0
-    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
