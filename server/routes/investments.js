@@ -464,6 +464,20 @@ router.get('/:id', (req, res) => {
   }
 });
 
+function recordBankDeduction(db, { userId, srcAcc, nativeAmount, invCur, baseCur, rates, txDate, description }) {
+  if (!srcAcc || !(Number(nativeAmount) > 0)) return;
+  const deductAmt = convertCurrency(nativeAmount, invCur, srcAcc.currency || baseCur, rates, baseCur);
+  const cashflowAmt = Math.round(convertCurrency(nativeAmount, invCur, baseCur, rates, baseCur) * 100) / 100;
+  db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+    .run(deductAmt, srcAcc.id, userId);
+
+  db.prepare(`
+    INSERT INTO cashflow (
+      type, amount, category, date, description, account_id, adjust_balance, user_id
+    ) VALUES ('expense', ?, 'Investment Deposit', ?, ?, ?, 1, ?)
+  `).run(cashflowAmt, txDate, description, srcAcc.id, userId);
+}
+
 // POST create
 router.post('/', async (req, res) => {
   try {
@@ -557,17 +571,18 @@ router.post('/', async (req, res) => {
       insertedId = result.lastInsertRowid;
 
       if (shouldDeduct) {
-        const deductAmt = convertCurrency(nativeCost, invCur, srcAcc.currency || baseCur, rates, baseCur);
-        const cashflowAmt = Math.round(convertCurrency(nativeCost, invCur, baseCur, rates, baseCur) * 100) / 100;
-        db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
-          .run(deductAmt, srcAcc.id, userId);
-
-        const cfDesc = `Investment: Bought ${cleanName} (${cleanCategory}${finalQty > 1 ? ` x ${finalQty}` : ''})${platform ? ` via ${platform}` : ''}`;
-        db.prepare(`
-          INSERT INTO cashflow (
-            type, amount, category, date, description, account_id, adjust_balance, user_id
-          ) VALUES ('expense', ?, 'Investment Deposit', ?, ?, ?, 1, ?)
-        `).run(cashflowAmt, txDate, cfDesc, srcAcc.id, userId);
+        const sipTag = is_sip ? 'SIP ' : '';
+        const cfDesc = `Investment (${sipTag}Deposit): Bought ${cleanName} (${cleanCategory}${finalQty > 0 ? ` x ${finalQty}` : ''})${platform ? ` via ${platform}` : ''}`;
+        recordBankDeduction(db, {
+          userId,
+          srcAcc,
+          nativeAmount: nativeCost,
+          invCur,
+          baseCur,
+          rates,
+          txDate,
+          description: cfDesc
+        });
       }
     })();
 
@@ -590,7 +605,8 @@ router.put('/:id', async (req, res) => {
       asset_name, category, buy_price, current_price, quantity, buy_date, platform, notes,
       is_sip, sip_monthly, interest_rate, maturity_date, currency, ticker,
       tenure, payout_frequency, receiving_account_id, receiving_account_name,
-      source_account_id, source_account_name, last_interest_date, previous_close
+      source_account_id, source_account_name, last_interest_date, previous_close,
+      deduct_from_source, deduct_amount, deduct_date, deduct_description
     } = req.body;
 
     const existing = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
@@ -623,17 +639,20 @@ router.put('/:id', async (req, res) => {
     const finalTicker = isFd ? '' : (ticker !== undefined ? String(ticker ?? '').trim() : (existing.ticker ?? ''));
 
     let srcId = existing.source_account_id;
+    let srcAcc = null;
     let finalSourceName = source_account_name ?? existing.source_account_name ?? '';
     if (source_account_id !== undefined) {
       if (source_account_id === null || source_account_id === '') {
         srcId = null;
         finalSourceName = '';
       } else {
-        const srcAcc = getOwnedAsset(db, source_account_id, userId);
+        srcAcc = getOwnedAsset(db, source_account_id, userId);
         if (!srcAcc) return res.status(404).json({ error: 'Selected source account not found' });
         srcId = srcAcc.id;
         if (!source_account_name) finalSourceName = srcAcc.name;
       }
+    } else if (srcId) {
+      srcAcc = getOwnedAsset(db, srcId, userId);
     }
 
     let recId = existing.receiving_account_id;
@@ -651,55 +670,99 @@ router.put('/:id', async (req, res) => {
     }
 
     const nextCurrency = currency !== undefined ? (currency || null) : existing.currency;
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
+    const invCur = nextCurrency || baseCur;
 
-    const stmt = db.prepare(`
-      UPDATE investments SET 
-        asset_name = ?, category = ?, buy_price = ?, current_price = ?, 
-        quantity = ?, buy_date = ?, platform = ?, notes = ?, is_sip = ?, sip_monthly = ?, interest_rate = ?, maturity_date = ?, currency = ?, ticker = ?,
-        tenure = ?, payout_frequency = ?, receiving_account_id = ?, receiving_account_name = ?,
-        source_account_id = ?, source_account_name = ?, last_interest_date = ?, previous_close = ?, updated_at = datetime('now')
-       WHERE id = ? AND user_id = ?
-    `);
-    stmt.run(
-      nextName,
-      nextCategory,
-      nextBuyPrice,
-      nextCurPrice,
-      nextQty,
-      buy_date ?? existing.buy_date,
-      platform !== undefined ? String(platform ?? '') : existing.platform,
-      notes !== undefined ? String(notes ?? '') : existing.notes,
-      is_sip !== undefined ? (is_sip ? 1 : 0) : existing.is_sip,
-      nextSip ?? 0,
-      nextInterest ?? 0,
-      maturity_date !== undefined ? (maturity_date || null) : existing.maturity_date,
-      nextCurrency,
-      finalTicker,
-      tenure !== undefined ? String(tenure ?? '') : (existing.tenure ?? ''),
-      payout_frequency ?? existing.payout_frequency ?? 'Payment on Maturity',
-      recId,
-      finalReceivingName,
-      srcId,
-      finalSourceName,
-      last_interest_date !== undefined ? (last_interest_date || null) : (existing.last_interest_date ?? null),
-      nextPrevClose,
-      req.params.id,
-      userId
-    );
+    const prevNativeCost = isFdorRd(existing.category)
+      ? Number(existing.buy_price || 0)
+      : (Number(existing.buy_price || 0) * Number(existing.quantity || 1));
+    const newNativeCost = isFd ? nextBuyPrice : (nextBuyPrice * nextQty);
+    const deltaNativeCost = newNativeCost - prevNativeCost;
+    const parsedDeductAmt = (deduct_amount !== undefined && deduct_amount !== null && deduct_amount !== '')
+      ? parseFiniteNumber(deduct_amount)
+      : (deltaNativeCost > 0.009 ? Number(deltaNativeCost.toFixed(2)) : Number(newNativeCost.toFixed(2)));
+    if (parsedDeductAmt === null || Number.isNaN(parsedDeductAmt) || parsedDeductAmt < 0) {
+      return res.status(400).json({ error: 'Deduction amount must be a non-negative number' });
+    }
+    const shouldDeduct = Boolean(deduct_from_source && parsedDeductAmt > 0);
+    if (shouldDeduct && !srcAcc) {
+      return res.status(400).json({ error: 'Please select a source bank account to deduct from' });
+    }
 
-    // Sync current_price, previous_close, and ticker only across lots matching asset_name AND currency for this user
-    if (current_price !== undefined && nextCurPrice !== existing.current_price) {
-      db.prepare("UPDATE investments SET current_price=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
-        .run(nextCurPrice, nextName, nextCurrency || '', userId);
-    }
-    if (previous_close !== undefined && nextPrevClose !== existing.previous_close) {
-      db.prepare("UPDATE investments SET previous_close=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
-        .run(nextPrevClose, nextName, nextCurrency || '', userId);
-    }
-    if (ticker !== undefined && finalTicker !== existing.ticker && !isFd) {
-      db.prepare("UPDATE investments SET ticker=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
-        .run(finalTicker, nextName, nextCurrency || '', userId);
-    }
+    const nextBuyDate = buy_date ?? existing.buy_date;
+    const deductTxDate = deduct_date && /^\d{4}-\d{2}-\d{2}/.test(String(deduct_date))
+      ? String(deduct_date).slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+    const nextIsSip = is_sip !== undefined ? (is_sip ? 1 : 0) : existing.is_sip;
+    const nextPlatform = platform !== undefined ? String(platform ?? '') : existing.platform;
+
+    db.transaction(() => {
+      const stmt = db.prepare(`
+        UPDATE investments SET 
+          asset_name = ?, category = ?, buy_price = ?, current_price = ?, 
+          quantity = ?, buy_date = ?, platform = ?, notes = ?, is_sip = ?, sip_monthly = ?, interest_rate = ?, maturity_date = ?, currency = ?, ticker = ?,
+          tenure = ?, payout_frequency = ?, receiving_account_id = ?, receiving_account_name = ?,
+          source_account_id = ?, source_account_name = ?, last_interest_date = ?, previous_close = ?, updated_at = datetime('now')
+         WHERE id = ? AND user_id = ?
+      `);
+      stmt.run(
+        nextName,
+        nextCategory,
+        nextBuyPrice,
+        nextCurPrice,
+        nextQty,
+        nextBuyDate,
+        nextPlatform,
+        notes !== undefined ? String(notes ?? '') : existing.notes,
+        nextIsSip,
+        nextSip ?? 0,
+        nextInterest ?? 0,
+        maturity_date !== undefined ? (maturity_date || null) : existing.maturity_date,
+        nextCurrency,
+        finalTicker,
+        tenure !== undefined ? String(tenure ?? '') : (existing.tenure ?? ''),
+        payout_frequency ?? existing.payout_frequency ?? 'Payment on Maturity',
+        recId,
+        finalReceivingName,
+        srcId,
+        finalSourceName,
+        last_interest_date !== undefined ? (last_interest_date || null) : (existing.last_interest_date ?? null),
+        nextPrevClose,
+        req.params.id,
+        userId
+      );
+
+      // Sync current_price, previous_close, and ticker only across lots matching asset_name AND currency for this user
+      if (current_price !== undefined && nextCurPrice !== existing.current_price) {
+        db.prepare("UPDATE investments SET current_price=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
+          .run(nextCurPrice, nextName, nextCurrency || '', userId);
+      }
+      if (previous_close !== undefined && nextPrevClose !== existing.previous_close) {
+        db.prepare("UPDATE investments SET previous_close=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
+          .run(nextPrevClose, nextName, nextCurrency || '', userId);
+      }
+      if (ticker !== undefined && finalTicker !== existing.ticker && !isFd) {
+        db.prepare("UPDATE investments SET ticker=?, updated_at=datetime('now') WHERE asset_name=? AND COALESCE(currency, '') = COALESCE(?, '') AND user_id=?")
+          .run(finalTicker, nextName, nextCurrency || '', userId);
+      }
+
+      if (shouldDeduct) {
+        const sipTag = nextIsSip ? 'SIP ' : '';
+        const cfDesc = (deduct_description && String(deduct_description).trim())
+          ? String(deduct_description).trim()
+          : `Investment (${sipTag}Deposit): ${nextName} (${nextCategory}${nextQty > 0 ? ` x ${nextQty}` : ''})${nextPlatform ? ` via ${nextPlatform}` : ''}`;
+        recordBankDeduction(db, {
+          userId,
+          srcAcc,
+          nativeAmount: parsedDeductAmt,
+          invCur,
+          baseCur,
+          rates,
+          txDate: deductTxDate,
+          description: cfDesc
+        });
+      }
+    })();
 
     await takeSnapshot(userId);
     const item = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);

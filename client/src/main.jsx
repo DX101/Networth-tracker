@@ -2171,7 +2171,19 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                   <input
                     type="checkbox"
                     checked={!!form[f.name]}
-                    onChange={e => setForm({ ...form, [f.name]: e.target.checked })}
+                    onChange={e => {
+                      const checked = e.target.checked;
+                      const next = { ...form, [f.name]: checked };
+                      if (f.name === 'deduct_from_source' && checked && form.id && (next.deduct_amount === undefined || next.deduct_amount === '')) {
+                        const orig = Number(next._original_invested || 0);
+                        const curTot = (isFdorRd(next.category) || isBond(next.category) || isNps(next.category))
+                          ? Number(next.buy_price || 0) * (isFdorRd(next.category) ? 1 : Number(next.quantity || 1))
+                          : Number(next.total_invested_input ?? (Number(next.buy_price || 0) * Number(next.quantity || 1)));
+                        const delta = Number((curTot - orig).toFixed(2));
+                        next.deduct_amount = delta > 0.009 ? delta : Number(curTot.toFixed(2));
+                      }
+                      setForm(next);
+                    }}
                     style={{ width: 'auto' }}
                   />
                 )}
@@ -2237,12 +2249,42 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                   <div>
                     <input
                       type={f.type || 'text'}
+                      step={f.type === 'number' ? 'any' : undefined}
                       placeholder={fieldPlaceholder}
                       value={form[f.name] ?? ''}
                       onChange={e => {
                         const val = e.target.value;
                         const next = { ...form, [f.name]: val };
-                        if (isFdorRd(next.category) || isBond(next.category)) {
+                        const isMarketLot = !isFdorRd(next.category) && !isBond(next.category) && !isNps(next.category);
+                        if (f.name === 'deduct_amount') {
+                          next._custom_deduct_amount = true;
+                        } else if (f.name === 'total_invested_input' && isMarketLot) {
+                          const amt = Number(val);
+                          if (val !== '' && Number.isFinite(amt) && amt >= 0) {
+                            const bp = Number(next.buy_price);
+                            const qtyNum = Number(next.quantity);
+                            if (Number.isFinite(bp) && bp > 0) {
+                              next.quantity = Number((amt / bp).toFixed(4));
+                            } else if (Number.isFinite(qtyNum) && qtyNum > 0) {
+                              next.buy_price = Number((amt / qtyNum).toFixed(4));
+                            }
+                            if (form.id && !next._custom_deduct_amount) {
+                              const delta = Number((amt - Number(next._original_invested || 0)).toFixed(2));
+                              next.deduct_amount = delta > 0.009 ? delta : Number(amt.toFixed(2));
+                            }
+                          }
+                        } else if ((f.name === 'buy_price' || f.name === 'quantity') && isMarketLot) {
+                          const q = Number(next.quantity);
+                          const bp = Number(next.buy_price);
+                          if (Number.isFinite(q) && q > 0 && Number.isFinite(bp) && bp >= 0) {
+                            const tot = Number((q * bp).toFixed(2));
+                            next.total_invested_input = tot;
+                            if (form.id && !next._custom_deduct_amount) {
+                              const delta = Number((tot - Number(next._original_invested || 0)).toFixed(2));
+                              next.deduct_amount = delta > 0.009 ? delta : tot;
+                            }
+                          }
+                        } else if (isFdorRd(next.category) || isBond(next.category)) {
                           if ((f.name === 'buy_date' || f.name === 'maturity_date') && !next.tenure) {
                             const autoT = calculateTenure(next.buy_date, next.maturity_date);
                             if (autoT) next.tenure = autoT;
@@ -2879,6 +2921,286 @@ function SellInvestmentModal({ investment, bankAccounts, settings, onCancel, onS
           <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
           <button type="submit" disabled={submitting} style={{ background: '#d97706', borderColor: '#b45309' }}>
             {submitting ? 'Processing...' : 'Confirm Sale / Redemption'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onSuccess }) {
+  const lot = holding?.lots?.[0] || holding || {};
+  const initNav = Number(holding?.current_price || lot.current_price || lot.buy_price || 0);
+  const initSipAmt = Number(lot.sip_monthly || 0);
+  const defaultAccountId = lot.source_account_id || (bankAccounts?.[0]?.id || '');
+
+  const [mode, setMode] = useState(lot.is_sip ? 'sip' : 'lumpsum');
+  const [amount, setAmount] = useState(initSipAmt > 0 ? String(initSipAmt) : '');
+  const [navPrice, setNavPrice] = useState(initNav > 0 ? String(initNav) : '');
+  const [units, setUnits] = useState(() => (initSipAmt > 0 && initNav > 0 ? (initSipAmt / initNav).toFixed(4) : ''));
+  const [date, setDate] = useState(() => getLocalDateStr());
+  const [sourceAccountId, setSourceAccountId] = useState(defaultAccountId);
+  const [deductFromSource, setDeductFromSource] = useState(Boolean(defaultAccountId));
+  const [fetchingQuote, setFetchingQuote] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+
+  const curCode = holding?.currency || settings?.currency || 'INR';
+  const sym = CURRENCIES[curCode] || settings?.currency_symbol || '₹';
+
+  const recalcUnits = (amtVal, navVal) => {
+    const a = Number(amtVal);
+    const n = Number(navVal);
+    if (amtVal !== '' && Number.isFinite(a) && a > 0 && Number.isFinite(n) && n > 0) {
+      setUnits((a / n).toFixed(4));
+    }
+  };
+
+  const handleAmountChange = (val) => {
+    setAmount(val);
+    recalcUnits(val, navPrice);
+  };
+
+  const handleNavChange = (val) => {
+    setNavPrice(val);
+    recalcUnits(amount, val);
+  };
+
+  const handleFetchNav = async () => {
+    if (fetchingQuote) return;
+    setFetchingQuote(true);
+    setError('');
+    try {
+      const q = new URLSearchParams({
+        ticker: holding?.ticker || lot.ticker || '',
+        name: holding?.asset_name || '',
+        category: holding?.category || '',
+        currency: curCode
+      });
+      const res = await api(`/investments/quote?${q.toString()}`, { timeoutMs: 25000 });
+      if (res && res.price !== undefined && res.price !== null) {
+        setNavPrice(String(res.price));
+        recalcUnits(amount, res.price);
+        showToast(`✓ Fetched live price (${res.source || 'market'}): ${res.price}`, 'success');
+      } else {
+        setError(res?.error || 'Could not fetch live price');
+      }
+    } catch (err) {
+      setError('Failed to fetch price: ' + (err.message || 'Network error'));
+    } finally {
+      setFetchingQuote(false);
+    }
+  };
+
+  const numAmount = Number(amount || 0);
+  const numNav = Number(navPrice || 0);
+  const numUnits = Number(units || 0);
+  const matchedBank = (bankAccounts || []).find(b => String(b.id) === String(sourceAccountId));
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!Number.isFinite(numAmount) || numAmount <= 0) {
+      setError('Please enter a valid investment amount greater than 0.');
+      return;
+    }
+    if (!Number.isFinite(numNav) || numNav <= 0) {
+      setError('Please enter a valid purchase NAV / price greater than 0.');
+      return;
+    }
+    if (!Number.isFinite(numUnits) || numUnits <= 0) {
+      setError('Please enter valid allotted units / quantity greater than 0.');
+      return;
+    }
+    if (deductFromSource && !sourceAccountId) {
+      setError('Please select a source bank account to deduct from.');
+      return;
+    }
+
+    setSubmitting(true);
+    setError('');
+    try {
+      await api('/investments', {
+        method: 'POST',
+        body: JSON.stringify({
+          asset_name: holding.asset_name,
+          category: holding.category,
+          buy_price: numNav,
+          current_price: Number(holding.current_price || numNav),
+          previous_close: holding.previous_close ?? null,
+          quantity: numUnits,
+          total_cost_override: numAmount,
+          buy_date: date,
+          platform: lot.platform || '',
+          ticker: holding.ticker || lot.ticker || '',
+          currency: curCode,
+          is_sip: mode === 'sip' ? 1 : 0,
+          sip_monthly: mode === 'sip' ? numAmount : Number(lot.sip_monthly || 0),
+          source_account_id: sourceAccountId ? Number(sourceAccountId) : null,
+          source_account_name: matchedBank ? matchedBank.name : (lot.source_account_name || ''),
+          receiving_account_id: lot.receiving_account_id || null,
+          receiving_account_name: lot.receiving_account_name || '',
+          deduct_from_source: Boolean(deductFromSource && sourceAccountId),
+          notes: mode === 'sip' ? 'Manual SIP Installment' : 'Lumpsum Investment'
+        })
+      });
+      onSuccess(
+        `Recorded ${mode === 'sip' ? 'SIP installment' : 'lumpsum investment'} of ${money(numAmount, { currency: curCode })} (${numUnits} units) in ${holding.asset_name}${deductFromSource && matchedBank ? ` & deducted from ${matchedBank.name}` : ''}.`
+      );
+    } catch (err) {
+      setError(err.message || 'Failed to record investment');
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onCancel}>
+      <form className="modal" onSubmit={handleSubmit} onClick={e => e.stopPropagation()} style={{ maxWidth: '520px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
+          <h2 style={{ margin: 0, fontSize: '18px', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span>➕</span> Record SIP / Lumpsum Buy
+          </h2>
+          <span className="badge" style={{ background: '#0c4a6e', color: '#7dd3fc', border: '1px solid #0284c7', fontSize: '12px', padding: '2px 8px', borderRadius: '4px' }}>
+            {holding.category}
+          </span>
+        </div>
+        <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: '#94a3b8' }}>
+          Add a new SIP installment or lumpsum top-up for <strong style={{ color: '#f8fafc' }}>{holding.asset_name}</strong> and optionally deduct the invested amount from your bank account.
+        </p>
+
+        {error && <div className="error" style={{ marginBottom: '12px' }}>{error}</div>}
+
+        <div style={{ display: 'flex', gap: '8px', marginBottom: '14px' }}>
+          <button
+            type="button"
+            onClick={() => setMode('sip')}
+            style={{
+              flex: 1,
+              padding: '8px 12px',
+              borderRadius: '8px',
+              border: mode === 'sip' ? '1px solid #38bdf8' : '1px solid #334155',
+              background: mode === 'sip' ? 'rgba(56, 189, 248, 0.16)' : '#0f172a',
+              color: mode === 'sip' ? '#38bdf8' : '#94a3b8',
+              fontWeight: 600,
+              cursor: 'pointer'
+            }}
+          >
+            📅 SIP Installment
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('lumpsum')}
+            style={{
+              flex: 1,
+              padding: '8px 12px',
+              borderRadius: '8px',
+              border: mode === 'lumpsum' ? '1px solid #14b8a6' : '1px solid #334155',
+              background: mode === 'lumpsum' ? 'rgba(20, 184, 166, 0.16)' : '#0f172a',
+              color: mode === 'lumpsum' ? '#2dd4bf' : '#94a3b8',
+              fontWeight: 600,
+              cursor: 'pointer'
+            }}
+          >
+            💰 Lumpsum
+          </button>
+        </div>
+
+        <div className="form-grid" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
+          <label>
+            <span>Amount Invested ({sym})</span>
+            <input
+              type="number"
+              step="any"
+              min="0.01"
+              required
+              placeholder="e.g. 1500"
+              value={amount}
+              onChange={e => handleAmountChange(e.target.value)}
+            />
+          </label>
+
+          <label>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+              <span>Buy NAV / Price ({sym})</span>
+              <button
+                type="button"
+                className="secondary"
+                disabled={fetchingQuote}
+                onClick={handleFetchNav}
+                style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
+              >
+                {fetchingQuote ? '⏳...' : '⚡ Fetch Live'}
+              </button>
+            </div>
+            <input
+              type="number"
+              step="any"
+              min="0.0001"
+              required
+              placeholder="e.g. 205.73"
+              value={navPrice}
+              onChange={e => handleNavChange(e.target.value)}
+            />
+          </label>
+
+          <label>
+            <span>Units / Quantity Allotted</span>
+            <input
+              type="number"
+              step="any"
+              min="0.0001"
+              required
+              placeholder="Auto-calculated"
+              value={units}
+              onChange={e => setUnits(e.target.value)}
+            />
+          </label>
+
+          <label>
+            <span>Investment Date</span>
+            <input
+              type="date"
+              required
+              value={date}
+              onChange={e => setDate(e.target.value)}
+            />
+          </label>
+
+          <label style={{ gridColumn: 'span 2' }}>
+            <span>Source Bank Account</span>
+            <select
+              value={sourceAccountId}
+              onChange={e => {
+                const v = e.target.value;
+                setSourceAccountId(v);
+                if (v) setDeductFromSource(true);
+              }}
+            >
+              <option value="">-- Select Bank Account --</option>
+              {(bankAccounts || []).map(b => (
+                <option key={b.id} value={b.id}>
+                  {b.name} ({money(b.current_value, settings)})
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: '10px', marginTop: '2px' }}>
+            <input
+              type="checkbox"
+              checked={deductFromSource}
+              onChange={e => setDeductFromSource(e.target.checked)}
+              style={{ width: 'auto', margin: 0 }}
+            />
+            <span style={{ fontSize: '13px', color: '#e2e8f0' }}>
+              Deduct {numAmount > 0 ? money(numAmount, { currency: curCode }) : 'amount'} from {matchedBank ? matchedBank.name : 'source account'} balance & log in Cashflow
+            </span>
+          </label>
+        </div>
+
+        <div className="modal-actions" style={{ marginTop: '20px' }}>
+          <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
+          <button type="submit" disabled={submitting} style={{ background: '#0284c7', borderColor: '#0369a1' }}>
+            {submitting ? 'Saving...' : `Record ${mode === 'sip' ? 'SIP' : 'Lumpsum'}`}
           </button>
         </div>
       </form>
@@ -4633,6 +4955,7 @@ function PortfolioTracker({ settings, categories }) {
   const [updatingPrice, setUpdatingPrice] = useState(null);
   const [receiveInterestModal, setReceiveInterestModal] = useState(null);
   const [sellLotModal, setSellLotModal] = useState(null);
+  const [buyMoreModal, setBuyMoreModal] = useState(null);
   const [error, setError] = useState('');
   const [graphRefresh, setGraphRefresh] = useState(0);
   const [expandedAsset, setExpandedAsset] = useState(null);
@@ -4697,6 +5020,11 @@ function PortfolioTracker({ settings, categories }) {
 
   async function save(form) {
     const payload = { ...form };
+    const enteredTotalInvested = Number(payload.total_invested_input || 0);
+    delete payload.total_invested_input;
+    delete payload._original_invested;
+    delete payload._custom_deduct_amount;
+
     if (isFdorRd(payload.category)) {
       payload.quantity = 1;
       payload.ticker = '';
@@ -4728,6 +5056,12 @@ function PortfolioTracker({ settings, categories }) {
         payload.current_price = enteredValuation;
         payload.total_cost_override = enteredInvested;
       }
+    } else if (!form.id && Number.isFinite(enteredTotalInvested) && enteredTotalInvested > 0) {
+      payload.total_cost_override = enteredTotalInvested;
+    }
+
+    if (payload.deduct_from_source && !payload.source_account_id) {
+      throw new Error('Please select a Source Bank Account to deduct from.');
     }
 
     if (payload.source_account_id) {
@@ -4766,13 +5100,25 @@ function PortfolioTracker({ settings, categories }) {
   const prepareLotForEditing = (lot) => {
     if (!lot) return null;
     if (isNps(lot.category) && Number(lot.quantity) > 1) {
+      const totalOrig = Number((Number(lot.buy_price || 0) * Number(lot.quantity)).toFixed(2));
       return {
         ...lot,
-        buy_price: Number((Number(lot.buy_price || 0) * Number(lot.quantity)).toFixed(2)),
-        current_price: Number((Number(lot.current_price || 0) * Number(lot.quantity)).toFixed(2))
+        buy_price: totalOrig,
+        current_price: Number((Number(lot.current_price || 0) * Number(lot.quantity)).toFixed(2)),
+        _original_invested: totalOrig,
+        deduct_from_source: false
       };
     }
-    return lot;
+    const origCost = isFdorRd(lot.category)
+      ? Number(lot.buy_price || 0)
+      : Number((Number(lot.buy_price || 0) * Number(lot.quantity || 1)).toFixed(2));
+    return {
+      ...lot,
+      total_invested_input: origCost,
+      _original_invested: origCost,
+      deduct_from_source: false,
+      deduct_date: getLocalDateStr()
+    };
   };
 
   const grouped = {};
@@ -4897,6 +5243,13 @@ function PortfolioTracker({ settings, categories }) {
       type: 'number'
     },
     {
+      name: 'total_invested_input',
+      label: (form) => `Amount Invested (${CURRENCIES[form?.currency] || settings?.currency_symbol || '₹'})`,
+      placeholder: 'e.g. 1500 (auto-calculates units)',
+      type: 'number',
+      condition: (form) => !isFdorRd(form?.category) && !isBond(form?.category) && !isNps(form?.category)
+    },
+    {
       name: 'current_price',
       label: (form) => isFdorRd(form?.category)
         ? `Current / Maturity Value (${settings?.currency_symbol || '₹'})`
@@ -4940,9 +5293,22 @@ function PortfolioTracker({ settings, categories }) {
     },
     {
       name: 'deduct_from_source',
-      label: (form) => 'Deduct amount from source account balance & record in Cashflow',
+      label: 'Deduct amount from source account balance & record in Cashflow',
       type: 'checkbox',
-      condition: (form) => !form?.id && Boolean(form?.source_account_id)
+      condition: (form) => Boolean(form?.source_account_id)
+    },
+    {
+      name: 'deduct_amount',
+      label: (form) => `Amount to Deduct from Bank (${CURRENCIES[form?.currency] || settings?.currency_symbol || '₹'})`,
+      placeholder: 'e.g. 1500',
+      type: 'number',
+      condition: (form) => Boolean(form?.id) && Boolean(form?.source_account_id) && Boolean(form?.deduct_from_source)
+    },
+    {
+      name: 'deduct_date',
+      label: 'Deduction / Cashflow Date',
+      type: 'date',
+      condition: (form) => Boolean(form?.id) && Boolean(form?.source_account_id) && Boolean(form?.deduct_from_source)
     },
     {
       name: 'receiving_account_id',
@@ -4979,6 +5345,13 @@ function PortfolioTracker({ settings, categories }) {
       label: (form) => isNps(form?.category) ? 'Monthly Recurring Contribution (SIP)' : isRd(form?.category) ? 'Monthly Recurring Installment (RD)' : 'Is SIP?',
       type: 'checkbox',
       condition: (form) => (isRd(form?.category) || !isFdorRd(form?.category)) && !isBond(form?.category)
+    },
+    {
+      name: 'sip_monthly',
+      label: (form) => `Monthly SIP Amount (${CURRENCIES[form?.currency] || settings?.currency_symbol || '₹'})`,
+      placeholder: 'e.g. 1500',
+      type: 'number',
+      condition: (form) => Boolean(form?.is_sip) && !isFdorRd(form?.category) && !isBond(form?.category)
     },
     {
       name: 'notes',
@@ -5166,6 +5539,29 @@ function PortfolioTracker({ settings, categories }) {
                       </td>
                       <td style={{ textAlign: 'center' }} onClick={e => e.stopPropagation()}>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                          {!isFixedIncome(p.category) && (
+                            <button
+                              className="icon-btn"
+                              style={{
+                                width: 'auto',
+                                padding: '4px 10px',
+                                fontSize: '12px',
+                                background: 'linear-gradient(135deg, #0284c7, #0369a1)',
+                                color: '#fff',
+                                border: 'none',
+                                fontWeight: 600,
+                                borderRadius: '6px',
+                                cursor: 'pointer'
+                              }}
+                              title="Record SIP installment or lumpsum top-up"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setBuyMoreModal(p);
+                              }}
+                            >
+                              ➕ SIP / Buy
+                            </button>
+                          )}
                           <button
                             className="icon-btn"
                             style={{
@@ -5413,6 +5809,20 @@ function PortfolioTracker({ settings, categories }) {
             await load();
             setGraphRefresh((value) => value + 1);
             alert(msg);
+          }}
+        />
+      )}
+      {buyMoreModal && (
+        <BuyMoreInvestmentModal
+          holding={buyMoreModal}
+          bankAccounts={bankAccounts}
+          settings={settings}
+          onCancel={() => setBuyMoreModal(null)}
+          onSuccess={async (msg) => {
+            setBuyMoreModal(null);
+            await load();
+            setGraphRefresh((value) => value + 1);
+            showToast(msg, 'success');
           }}
         />
       )}
