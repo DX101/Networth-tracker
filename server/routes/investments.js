@@ -117,7 +117,7 @@ async function getYahooAuth(force = false) {
         }
       }
     }
-  } catch (_) {}
+  } catch (_) { }
   return null;
 }
 
@@ -146,7 +146,7 @@ async function fetchYahooBatchQuotes(symbols) {
           }
           break;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
   }
   return map;
@@ -168,7 +168,7 @@ async function fetchYahooChart(symbol) {
           return { meta, resolvedSymbol: meta.symbol || symbol };
         }
       }
-    } catch (_) {}
+    } catch (_) { }
   }
   const batch = await fetchYahooBatchQuotes([symbol]);
   if (batch.has(symbol.toUpperCase())) {
@@ -216,7 +216,7 @@ async function fetchGoogleFinanceQuote(symbol, targetCur = 'INR') {
       const meta = { regularMarketPrice: num, currency: qCur };
       if (Number.isFinite(prevNum) && prevNum > 0) meta.previousClose = prevNum;
       return { meta, resolvedSymbol: clean };
-    } catch (_) {}
+    } catch (_) { }
   }
   return null;
 }
@@ -287,7 +287,7 @@ async function searchYahooSymbol(query, targetCur = 'INR') {
         const eq = quotes.find(q => ['EQUITY', 'ETF', 'CRYPTOCURRENCY'].includes(q.quoteType));
         return (eq || quotes[0]).symbol;
       }
-    } catch (_) {}
+    } catch (_) { }
   }
   return '';
 }
@@ -606,7 +606,7 @@ router.put('/:id', async (req, res) => {
       is_sip, sip_monthly, interest_rate, maturity_date, currency, ticker,
       tenure, payout_frequency, receiving_account_id, receiving_account_name,
       source_account_id, source_account_name, last_interest_date, previous_close,
-      deduct_from_source, deduct_amount, deduct_date, deduct_description
+      deduct_from_source, deduct_amount, deduct_date, deduct_description, total_cost_override
     } = req.body;
 
     const existing = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
@@ -673,10 +673,16 @@ router.put('/:id', async (req, res) => {
     const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
     const invCur = nextCurrency || baseCur;
 
+    const overrideCost = (total_cost_override !== undefined && total_cost_override !== null && total_cost_override !== '')
+      ? parseFiniteNumber(total_cost_override)
+      : null;
+    if (overrideCost !== null && (Number.isNaN(overrideCost) || overrideCost < 0)) {
+      return res.status(400).json({ error: 'Invalid total_cost_override' });
+    }
     const prevNativeCost = isFdorRd(existing.category)
       ? Number(existing.buy_price || 0)
       : (Number(existing.buy_price || 0) * Number(existing.quantity || 1));
-    const newNativeCost = isFd ? nextBuyPrice : (nextBuyPrice * nextQty);
+    const newNativeCost = isFd ? nextBuyPrice : (overrideCost !== null ? overrideCost : (nextBuyPrice * nextQty));
     const deltaNativeCost = newNativeCost - prevNativeCost;
     const parsedDeductAmt = (deduct_amount !== undefined && deduct_amount !== null && deduct_amount !== '')
       ? parseFiniteNumber(deduct_amount)
@@ -1101,11 +1107,11 @@ router.post('/sync-prices', async (req, res) => {
         failedList.push(inv.ticker || inv.asset_name);
       }
     }, 6);
-    
+
     if (updatedCount > 0) {
       await takeSnapshot(userId);
     }
-    
+
     res.json({
       message: `Updated prices for ${updatedCount} asset${updatedCount === 1 ? '' : 's'}`,
       updated: updatedCount,

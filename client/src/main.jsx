@@ -110,7 +110,7 @@ function clearClientCaches() {
       if (k && k.startsWith(OFFLINE_CACHE_PREFIX)) toRemove.push(k);
     }
     toRemove.forEach(k => localStorage.removeItem(k));
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function getOfflineQueue() {
@@ -122,7 +122,7 @@ function saveOfflineQueue(queue) {
   try {
     localStorage.setItem(getOfflineQueueKey(), JSON.stringify(queue));
     window.dispatchEvent(new CustomEvent('offline:queue-changed', { detail: { count: queue.length } }));
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function getCachedApiData(path) {
@@ -135,7 +135,7 @@ function setCachedApiData(path, data) {
     if (data !== undefined && data !== null) {
       localStorage.setItem(getOfflineCacheKey(path), JSON.stringify(data));
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function mergeOfflineQueueIntoGet(path, baseData) {
@@ -256,7 +256,7 @@ async function flushOfflineQueue() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }
         });
-      } catch (_) {}
+      } catch (_) { }
       window.dispatchEvent(new CustomEvent('offline:synced', { detail: { synced, dropped: droppedCount, remaining: mergedRemaining.length } }));
       showToast(`✓ Synced ${synced} offline item${synced > 1 ? 's' : ''} to server & cloud!`, 'success');
     }
@@ -291,7 +291,7 @@ async function api(path, options = {}) {
     }
     if (isQueueableWrite) {
       let parsedBody = null;
-      try { parsedBody = options.body ? JSON.parse(options.body) : null; } catch (_) {}
+      try { parsedBody = options.body ? JSON.parse(options.body) : null; } catch (_) { }
       const queue = getOfflineQueue();
       const segments = path.split('?')[0].split('/').filter(Boolean);
 
@@ -525,8 +525,8 @@ function convertValue(amount, fromCurrency, settings) {
     if (rates[fromCurrency] && Number(rates[fromCurrency]) > 0) {
       return num * Number(rates[fromCurrency]);
     }
-  } catch (e) {}
-  
+  } catch (e) { }
+
   // Smart fallback if live rates not yet loaded
   const base = settings?.currency || 'INR';
   if (FALLBACK_EXCHANGE_RATES[base] && FALLBACK_EXCHANGE_RATES[base][fromCurrency]) {
@@ -702,11 +702,11 @@ function calculateTenure(startDateStr, endDateStr) {
   const d1 = new Date(startDateStr);
   const d2 = new Date(endDateStr);
   if (isNaN(d1.getTime()) || isNaN(d2.getTime()) || d2 <= d1) return '';
-  
+
   const diffTime = d2.getTime() - d1.getTime();
   const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
   const months = (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth());
-  
+
   if (diffDays >= 360 && diffDays <= 370) return '1 Year';
   if (diffDays >= 725 && diffDays <= 735) return '2 Years';
   if (diffDays >= 1090 && diffDays <= 1100) return '3 Years';
@@ -796,8 +796,8 @@ function BreakdownPanel({ type, data, totals, settings }) {
   const chartData = type === 'investments'
     ? rows.map(r => ({ name: r.asset_name || r.name, value: investmentCurrentValue(r, settings) }))
     : type === 'pnl'
-    ? rows.map(r => ({ name: r.asset_name || r.name, value: investmentCurrentValue(r, settings) - investmentInvestedAmount(r, settings) }))
-    : byCategory(rows, 'current_value', settings);
+      ? rows.map(r => ({ name: r.asset_name || r.name, value: investmentCurrentValue(r, settings) - investmentInvestedAmount(r, settings) }))
+      : byCategory(rows, 'current_value', settings);
   const pieData = chartData.filter(d => d.value > 0);
 
   return (
@@ -1867,7 +1867,7 @@ function CrudSummary({ title, rows, settings }) {
 function PerformanceGraph({ config, settings, refreshKey = 0, liveRows = [] }) {
   const rows = useMemo(() => {
     if (!liveRows || !liveRows.length || !config) return [];
-    
+
     // Get the date key for each item
     const getDateKey = (item) => {
       const raw = item.date_added || item.buy_date || item.date || getLocalDateStr();
@@ -1883,7 +1883,7 @@ function PerformanceGraph({ config, settings, refreshKey = 0, liveRows = [] }) {
     return sortedDates.map(dateKey => {
       const point = { date: dateKey };
       const itemsUpToDate = liveRows.filter(item => getDateKey(item) <= dateKey);
-      
+
       for (const series of config.series) {
         point[series.label] = itemsUpToDate.reduce((sum, item) => {
           return sum + (series.getValue ? series.getValue(item) : Number(item.current_value || item.amount || 0));
@@ -1895,7 +1895,7 @@ function PerformanceGraph({ config, settings, refreshKey = 0, liveRows = [] }) {
 
   if (!config) return null;
   if (rows.length === 0) return <div className="chart-card"><h3>{config.title}</h3><p className="muted">No historical data yet. Add some records to track performance over time.</p></div>;
-  
+
   return (
     <Chart title={config.title}>
       {config.type === 'bar' ? (
@@ -1963,7 +1963,7 @@ function CrudPage({ title, endpoint, fields, columns, settings, performance, cus
       }
     }
   }
-  return <section className="page"><div className="page-head"><h1>{title}</h1><div style={{display: 'flex', gap: '8px'}}>{customAction}<button onClick={() => setEditing({})}>Add {singular}</button></div></div>{error && <div className="error">{error}</div>}<CrudSummary title={title} rows={rows} settings={settings} /><PerformanceGraph config={performance} settings={settings} refreshKey={graphRefresh} liveRows={rows} /><Table columns={columns(settings)} rows={rows} onEdit={(row) => setEditing({ ...row })} onDelete={remove} />{editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} ${singular}`} fields={fields} initial={editing} onCancel={() => setEditing(null)} onSave={save} settings={settings} />}</section>;
+  return <section className="page"><div className="page-head"><h1>{title}</h1><div style={{ display: 'flex', gap: '8px' }}>{customAction}<button onClick={() => setEditing({})}>Add {singular}</button></div></div>{error && <div className="error">{error}</div>}<CrudSummary title={title} rows={rows} settings={settings} /><PerformanceGraph config={performance} settings={settings} refreshKey={graphRefresh} liveRows={rows} /><Table columns={columns(settings)} rows={rows} onEdit={(row) => setEditing({ ...row })} onDelete={remove} />{editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} ${singular}`} fields={fields} initial={editing} onCancel={() => setEditing(null)} onSave={save} settings={settings} />}</section>;
 }
 
 function BudgetPlanner({ settings }) {
@@ -1997,12 +1997,12 @@ function BudgetPlanner({ settings }) {
   function exportBudgetToPDF(budget) {
     const element = document.getElementById(`budget-card-${budget.id}`);
     if (!element) return;
-    const opt = { 
-      margin: 0.5, 
-      filename: `${budget.category}-Budget.pdf`, 
-      image: { type: 'jpeg', quality: 0.98 }, 
-      html2canvas: { scale: 2, windowWidth: element.scrollWidth, width: element.scrollWidth }, 
-      jsPDF: { unit: 'in', format: 'letter', orientation: 'landscape' } 
+    const opt = {
+      margin: 0.5,
+      filename: `${budget.category}-Budget.pdf`,
+      image: { type: 'jpeg', quality: 0.98 },
+      html2canvas: { scale: 2, windowWidth: element.scrollWidth, width: element.scrollWidth },
+      jsPDF: { unit: 'in', format: 'letter', orientation: 'landscape' }
     };
     html2pdf().set(opt).from(element).save();
   }
@@ -2012,41 +2012,41 @@ function BudgetPlanner({ settings }) {
   const budgetFields = [{ name: 'category', label: 'Category' }, { name: 'monthly_limit', label: 'Budget Amount', type: 'number' }, { name: 'start_date', label: 'Start Date', type: 'date' }, { name: 'end_date', label: 'End Date', type: 'date' }, { name: 'notes', label: 'Notes' }];
   const expenseFields = [{ name: 'title', label: 'Expense Title' }, { name: 'amount', label: 'Amount', type: 'number' }, { name: 'date', label: 'Date', type: 'date' }, { name: 'notes', label: 'Notes' }];
   return <section className="page budget-page"><div className="page-head"><div><h1>Budget Planner</h1><p className="muted">Independent budget planning with manual categories, date range, expense tracking.</p></div><button onClick={() => setEditing({ start_date: `${year}-${String(month).padStart(2, '0')}-01`, end_date: `${year}-${String(month).padStart(2, '0')}-${lastDayOfMonth}` })}>+ Add Budget</button></div><div className="budget-filters"><select value={month} onChange={e => setMonth(Number(e.target.value))}>{MONTHS.map((l, i) => <option key={l} value={i + 1}>{l}</option>)}</select><select value={year} onChange={e => setYear(Number(e.target.value))}>{yearOptions.map(v => <option key={v} value={v}>{v}</option>)}</select></div>{error && <div className="error">{error}</div>}      <div className="cards budget-cards">
-        <div className="card stat-card stat-teal">
-          <div className="stat-card-head">
-            <span className="stat-icon-chip">🎯</span>
-            <span className="stat-label">Total Budget</span>
-          </div>
-          <strong className="stat-value">{money(summary.total_budget, settings)}</strong>
-          <small style={{ color: '#64748b', fontSize: '11px' }}>{summary.categories?.length || 0} categories set</small>
-        </div>
-        <div className="card stat-card stat-yellow">
-          <div className="stat-card-head">
-            <span className="stat-icon-chip">💸</span>
-            <span className="stat-label">Total Spent</span>
-          </div>
-          <strong className="stat-value">{money(summary.total_spent, settings)}</strong>
-          <small style={{ color: '#64748b', fontSize: '11px' }}>Current month</small>
-        </div>
-        <div className="card stat-card stat-emerald">
-          <div className="stat-card-head">
-            <span className="stat-icon-chip">💰</span>
-            <span className="stat-label">Remaining</span>
-          </div>
-          <strong className="stat-value">{money(summary.total_remaining, settings)}</strong>
-          <small style={{ color: '#64748b', fontSize: '11px' }}>Available funds</small>
-        </div>
-        <div className="card stat-card stat-blue">
-          <div className="stat-card-head">
-            <span className="stat-icon-chip">⚡</span>
-            <span className="stat-label">Budget Used</span>
-          </div>
-          <strong className="stat-value">{Number(summary.percent_used || 0).toFixed(1)}%</strong>
-          <small style={{ color: Number(summary.percent_used || 0) > 100 ? '#f43f5e' : '#64748b', fontSize: '11px' }}>
-            {Number(summary.percent_used || 0) > 100 ? 'Over limit' : 'On track'}
-          </small>
-        </div>
-      </div><div className="budget-layout"><Chart title="Budget vs. Actual Spending"><BarChart data={chartRows}><CartesianGrid strokeDasharray="3 3" stroke="#1e293b" /><XAxis dataKey="name" /><YAxis /><Tooltip content={<PremiumTooltip settings={settings} />} cursor={{ fill: 'rgba(20,184,166,0.08)' }} /><Bar dataKey="Budget" fill="#14b8a6" radius={[8,8,0,0]} /><Bar dataKey="Spent" fill="#f59e0b" radius={[8,8,0,0]} /></BarChart></Chart><div className="budget-breakdown card"><h3>Category Breakdown</h3>{summary.categories.length === 0 ? <p className="muted">No budgets yet.</p> : summary.categories.map(item => { const p = Number(item.percent_used || 0); return <div className="budget-progress" key={item.id}><div className="budget-progress-head"><strong>{item.category}</strong><span>{money(item.spent, settings)} / {money(item.monthly_limit, settings)} {'\u2022'} {p.toFixed(1)}%</span></div><div className="budget-track"><div style={{ width: `${Math.min(p, 100)}%` }} /></div></div>; })}</div></div><div className="budget-list">{budgets.map(b => <div className="budget-detail card" key={b.id} id={`budget-card-${b.id}`}><div className="budget-detail-head"><div><h3>{b.category}</h3><p className="muted">{formatDate(b.start_date, settings)}{b.end_date ? ` - ${formatDate(b.end_date, settings)}` : ''}</p></div><div className="actions" data-html2canvas-ignore="true"><button className="secondary" onClick={() => exportBudgetToPDF(b)}>Export PDF</button><button className="secondary" onClick={() => setEditing(b)}>Edit</button><button className="danger" onClick={() => removeBudget(b.id)}>Delete</button></div></div><div className="budget-metrics"><MiniRow label="Budget" value={b.monthly_limit} settings={settings} tone="good" /><MiniRow label="Spent" value={b.spent} settings={settings} tone="bad" /><MiniRow label="Remaining" value={b.remaining} settings={settings} tone={b.remaining >= 0 ? 'good' : 'bad'} /><MiniRow label="Used" value={Number(b.percent_used || 0).toFixed(1)} settings={{ currency_symbol: '' }} suffix="%" /></div><div className="budget-detail-grid"><div><div className="section-title"><h3>Expenses</h3><button data-html2canvas-ignore="true" onClick={() => setExpenseBudget(b)}>+ Add Expense</button></div><div className="budget-expenses">{b.expenses?.length ? b.expenses.map(e => <div className="budget-expense-row" key={e.id}><div><strong>{e.title}</strong><small>{formatDate(e.date, settings)}{e.notes ? ` \u2022 ${e.notes}` : ''}</small></div><div className="actions"><span>{money(e.amount, settings)}</span><button data-html2canvas-ignore="true" className="danger" onClick={() => removeExpense(b.id, e.id)}>Delete</button></div></div>) : <p className="muted">No expenses yet.</p>}</div></div>{(() => { const pieData = [...(b.expenses || []).map(e => ({ name: e.title, value: Number(e.amount || 0) }))]; const rem = Math.max(Number(b.remaining || 0), 0); if (rem > 0) pieData.push({ name: 'Remaining', value: rem }); if (pieData.length === 0) pieData.push({ name: 'Empty', value: 1 }); return <div className="chart-card"><div className="chart-head"><h3>{b.category} Expense Split</h3></div><div style={{ width: '100%', height: 260 }}><ResponsiveContainer width="100%" height={260}><PieChart><Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={50} outerRadius={88} paddingAngle={pieData.length > 1 ? 3 : 0}>{pieData.map((entry, i) => <Cell key={i} fill={entry.name === 'Remaining' ? '#334155' : entry.name === 'Empty' ? '#1e293b' : COLORS[i % COLORS.length]} />)}</Pie><Tooltip content={<PremiumTooltip settings={settings} />} /></PieChart></ResponsiveContainer></div></div>; })()}</div></div>)}</div>{editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} Budget`} fields={budgetFields} initial={editing} onCancel={() => setEditing(null)} onSave={saveBudget} />}{expenseBudget && <Modal title={`Add Expense \u2022 ${expenseBudget.category}`} fields={expenseFields} initial={{ date: getLocalDateStr() }} onCancel={() => setExpenseBudget(null)} onSave={addExpense} />}</section>;
+    <div className="card stat-card stat-teal">
+      <div className="stat-card-head">
+        <span className="stat-icon-chip">🎯</span>
+        <span className="stat-label">Total Budget</span>
+      </div>
+      <strong className="stat-value">{money(summary.total_budget, settings)}</strong>
+      <small style={{ color: '#64748b', fontSize: '11px' }}>{summary.categories?.length || 0} categories set</small>
+    </div>
+    <div className="card stat-card stat-yellow">
+      <div className="stat-card-head">
+        <span className="stat-icon-chip">💸</span>
+        <span className="stat-label">Total Spent</span>
+      </div>
+      <strong className="stat-value">{money(summary.total_spent, settings)}</strong>
+      <small style={{ color: '#64748b', fontSize: '11px' }}>Current month</small>
+    </div>
+    <div className="card stat-card stat-emerald">
+      <div className="stat-card-head">
+        <span className="stat-icon-chip">💰</span>
+        <span className="stat-label">Remaining</span>
+      </div>
+      <strong className="stat-value">{money(summary.total_remaining, settings)}</strong>
+      <small style={{ color: '#64748b', fontSize: '11px' }}>Available funds</small>
+    </div>
+    <div className="card stat-card stat-blue">
+      <div className="stat-card-head">
+        <span className="stat-icon-chip">⚡</span>
+        <span className="stat-label">Budget Used</span>
+      </div>
+      <strong className="stat-value">{Number(summary.percent_used || 0).toFixed(1)}%</strong>
+      <small style={{ color: Number(summary.percent_used || 0) > 100 ? '#f43f5e' : '#64748b', fontSize: '11px' }}>
+        {Number(summary.percent_used || 0) > 100 ? 'Over limit' : 'On track'}
+      </small>
+    </div>
+  </div><div className="budget-layout"><Chart title="Budget vs. Actual Spending"><BarChart data={chartRows}><CartesianGrid strokeDasharray="3 3" stroke="#1e293b" /><XAxis dataKey="name" /><YAxis /><Tooltip content={<PremiumTooltip settings={settings} />} cursor={{ fill: 'rgba(20,184,166,0.08)' }} /><Bar dataKey="Budget" fill="#14b8a6" radius={[8, 8, 0, 0]} /><Bar dataKey="Spent" fill="#f59e0b" radius={[8, 8, 0, 0]} /></BarChart></Chart><div className="budget-breakdown card"><h3>Category Breakdown</h3>{summary.categories.length === 0 ? <p className="muted">No budgets yet.</p> : summary.categories.map(item => { const p = Number(item.percent_used || 0); return <div className="budget-progress" key={item.id}><div className="budget-progress-head"><strong>{item.category}</strong><span>{money(item.spent, settings)} / {money(item.monthly_limit, settings)} {'\u2022'} {p.toFixed(1)}%</span></div><div className="budget-track"><div style={{ width: `${Math.min(p, 100)}%` }} /></div></div>; })}</div></div><div className="budget-list">{budgets.map(b => <div className="budget-detail card" key={b.id} id={`budget-card-${b.id}`}><div className="budget-detail-head"><div><h3>{b.category}</h3><p className="muted">{formatDate(b.start_date, settings)}{b.end_date ? ` - ${formatDate(b.end_date, settings)}` : ''}</p></div><div className="actions" data-html2canvas-ignore="true"><button className="secondary" onClick={() => exportBudgetToPDF(b)}>Export PDF</button><button className="secondary" onClick={() => setEditing(b)}>Edit</button><button className="danger" onClick={() => removeBudget(b.id)}>Delete</button></div></div><div className="budget-metrics"><MiniRow label="Budget" value={b.monthly_limit} settings={settings} tone="good" /><MiniRow label="Spent" value={b.spent} settings={settings} tone="bad" /><MiniRow label="Remaining" value={b.remaining} settings={settings} tone={b.remaining >= 0 ? 'good' : 'bad'} /><MiniRow label="Used" value={Number(b.percent_used || 0).toFixed(1)} settings={{ currency_symbol: '' }} suffix="%" /></div><div className="budget-detail-grid"><div><div className="section-title"><h3>Expenses</h3><button data-html2canvas-ignore="true" onClick={() => setExpenseBudget(b)}>+ Add Expense</button></div><div className="budget-expenses">{b.expenses?.length ? b.expenses.map(e => <div className="budget-expense-row" key={e.id}><div><strong>{e.title}</strong><small>{formatDate(e.date, settings)}{e.notes ? ` \u2022 ${e.notes}` : ''}</small></div><div className="actions"><span>{money(e.amount, settings)}</span><button data-html2canvas-ignore="true" className="danger" onClick={() => removeExpense(b.id, e.id)}>Delete</button></div></div>) : <p className="muted">No expenses yet.</p>}</div></div>{(() => { const pieData = [...(b.expenses || []).map(e => ({ name: e.title, value: Number(e.amount || 0) }))]; const rem = Math.max(Number(b.remaining || 0), 0); if (rem > 0) pieData.push({ name: 'Remaining', value: rem }); if (pieData.length === 0) pieData.push({ name: 'Empty', value: 1 }); return <div className="chart-card"><div className="chart-head"><h3>{b.category} Expense Split</h3></div><div style={{ width: '100%', height: 260 }}><ResponsiveContainer width="100%" height={260}><PieChart><Pie data={pieData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={50} outerRadius={88} paddingAngle={pieData.length > 1 ? 3 : 0}>{pieData.map((entry, i) => <Cell key={i} fill={entry.name === 'Remaining' ? '#334155' : entry.name === 'Empty' ? '#1e293b' : COLORS[i % COLORS.length]} />)}</Pie><Tooltip content={<PremiumTooltip settings={settings} />} /></PieChart></ResponsiveContainer></div></div>; })()}</div></div>)}</div>{editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} Budget`} fields={budgetFields} initial={editing} onCancel={() => setEditing(null)} onSave={saveBudget} />}{expenseBudget && <Modal title={`Add Expense \u2022 ${expenseBudget.category}`} fields={expenseFields} initial={{ date: getLocalDateStr() }} onCancel={() => setExpenseBudget(null)} onSave={addExpense} />}</section>;
 }
 
 function Modal({ title, fields, initial, onCancel, onSave, settings }) {
@@ -2117,7 +2117,7 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
         }
       }
       await onSave(payload);
-    } catch(err) {
+    } catch (err) {
       setModalError(err.message || 'Save failed');
     } finally {
       setSaving(false);
@@ -2166,7 +2166,7 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
             const fieldPlaceholder = typeof f.placeholder === 'function' ? f.placeholder(form) : (f.placeholder || '');
 
             return (
-              <label key={f.name} style={f.type === 'checkbox' ? {display: 'flex', alignItems: 'center', gap: '10px'} : {}}>
+              <label key={f.name} style={f.type === 'checkbox' ? { display: 'flex', alignItems: 'center', gap: '10px' } : {}}>
                 {f.type === 'checkbox' && (
                   <input
                     type="checkbox"
@@ -2176,9 +2176,11 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                       const next = { ...form, [f.name]: checked };
                       if (f.name === 'deduct_from_source' && checked && form.id && (next.deduct_amount === undefined || next.deduct_amount === '')) {
                         const orig = Number(next._original_invested || 0);
-                        const curTot = (isFdorRd(next.category) || isBond(next.category) || isNps(next.category))
-                          ? Number(next.buy_price || 0) * (isFdorRd(next.category) ? 1 : Number(next.quantity || 1))
-                          : Number(next.total_invested_input ?? (Number(next.buy_price || 0) * Number(next.quantity || 1)));
+                        const curTot = (isFdorRd(next.category) || isNps(next.category))
+                          ? Number(next.buy_price || 0)
+                          : isBond(next.category)
+                            ? Number(next.buy_price || 0) * Number(next.quantity || 1)
+                            : Number(next.total_invested_input ?? (Number(next.buy_price || 0) * Number(next.quantity || 1)));
                         const delta = Number((curTot - orig).toFixed(2));
                         next.deduct_amount = delta > 0.009 ? delta : Number(curTot.toFixed(2));
                       }
@@ -2190,7 +2192,7 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
                   <span>{fieldLabel}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    {f.name === 'current_price' && !isFixedIncome(form.category) && (form.ticker || form.asset_name) && (
+                    {f.name === 'current_price' && !isFixedIncome(form.category) && !isNps(form.category) && (form.ticker || form.asset_name) && (
                       <button
                         type="button"
                         className="secondary"
@@ -2283,6 +2285,12 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                               const delta = Number((tot - Number(next._original_invested || 0)).toFixed(2));
                               next.deduct_amount = delta > 0.009 ? delta : tot;
                             }
+                          }
+                        } else if (isNps(next.category) && f.name === 'buy_price') {
+                          const tot = Number(val);
+                          if (val !== '' && Number.isFinite(tot) && tot >= 0 && form.id && !next._custom_deduct_amount) {
+                            const delta = Number((tot - Number(next._original_invested || 0)).toFixed(2));
+                            next.deduct_amount = delta > 0.009 ? delta : Number(tot.toFixed(2));
                           }
                         } else if (isFdorRd(next.category) || isBond(next.category)) {
                           if ((f.name === 'buy_date' || f.name === 'maturity_date') && !next.tenure) {
@@ -2418,10 +2426,10 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
                 Price in {asset.currency || settings.currency} ({CURRENCIES[asset.currency] || settings.currency_symbol || '₹'})
               </label>
               {canAutoFetch && (
-                <button 
-                  type="button" 
-                  className="secondary" 
-                  onClick={handleAutoFetch} 
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={handleAutoFetch}
                   disabled={fetchingPrice}
                   style={{ fontSize: '12px', padding: '4px 10px', display: 'flex', alignItems: 'center', gap: '4px' }}
                 >
@@ -2429,12 +2437,12 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
                 </button>
               )}
             </div>
-            <input 
-              type="number" 
-              step="any" 
-              required 
-              value={nativePrice} 
-              onChange={e => handleNativeChange(e.target.value)} 
+            <input
+              type="number"
+              step="any"
+              required
+              value={nativePrice}
+              onChange={e => handleNativeChange(e.target.value)}
             />
             {fetchMsg && <div style={{ fontSize: '12px', color: '#10b981', marginTop: '4px' }}>✓ {fetchMsg}</div>}
           </div>
@@ -2446,11 +2454,11 @@ function UpdatePriceModal({ asset, settings, onCancel, onSave }) {
               </div>
               <label style={{ fontSize: '13px' }}>
                 Price in {settings.currency || 'INR'} ({settings.currency_symbol || '₹'})
-                <input 
-                  type="number" 
-                  step="any" 
-                  value={inrPrice} 
-                  onChange={e => handleInrChange(e.target.value)} 
+                <input
+                  type="number"
+                  step="any"
+                  value={inrPrice}
+                  onChange={e => handleInrChange(e.target.value)}
                   placeholder={`Enter price in ${settings.currency || 'INR'}`}
                 />
               </label>
@@ -2565,7 +2573,7 @@ function ReceiveInterestModal({ investment, bankAccounts, settings, onCancel, on
             {isRd(investment.category) ? 'Recurring Deposit (RD)' : isFd(investment.category) ? 'Fixed Deposit (FD)' : isBond(investment.category) ? 'Bond' : investment.category} • {payoutFreq}
           </span>
         </div>
-        
+
         <p style={{ margin: '0 0 16px 0', fontSize: '13px', color: '#94a3b8' }}>
           {isFixed
             ? 'Mark this period’s interest as received and automatically credit your bank account balance.'
@@ -2930,14 +2938,16 @@ function SellInvestmentModal({ investment, bankAccounts, settings, onCancel, onS
 
 function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onSuccess }) {
   const lot = holding?.lots?.[0] || holding || {};
+  const isNpsHolding = isNps(holding?.category);
   const initNav = Number(holding?.current_price || lot.current_price || lot.buy_price || 0);
   const initSipAmt = Number(lot.sip_monthly || 0);
   const defaultAccountId = lot.source_account_id || (bankAccounts?.[0]?.id || '');
+  const unitDecimals = isNpsHolding ? 6 : 4;
 
   const [mode, setMode] = useState(lot.is_sip ? 'sip' : 'lumpsum');
   const [amount, setAmount] = useState(initSipAmt > 0 ? String(initSipAmt) : '');
   const [navPrice, setNavPrice] = useState(initNav > 0 ? String(initNav) : '');
-  const [units, setUnits] = useState(() => (initSipAmt > 0 && initNav > 0 ? (initSipAmt / initNav).toFixed(4) : ''));
+  const [units, setUnits] = useState(() => (initSipAmt > 0 && initNav > 0 ? (initSipAmt / initNav).toFixed(unitDecimals) : ''));
   const [date, setDate] = useState(() => getLocalDateStr());
   const [sourceAccountId, setSourceAccountId] = useState(defaultAccountId);
   const [deductFromSource, setDeductFromSource] = useState(Boolean(defaultAccountId));
@@ -2952,7 +2962,7 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
     const a = Number(amtVal);
     const n = Number(navVal);
     if (amtVal !== '' && Number.isFinite(a) && a > 0 && Number.isFinite(n) && n > 0) {
-      setUnits((a / n).toFixed(4));
+      setUnits((a / n).toFixed(unitDecimals));
     }
   };
 
@@ -2967,7 +2977,7 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
   };
 
   const handleFetchNav = async () => {
-    if (fetchingQuote) return;
+    if (fetchingQuote || isNpsHolding) return;
     setFetchingQuote(true);
     setError('');
     try {
@@ -3000,11 +3010,11 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!Number.isFinite(numAmount) || numAmount <= 0) {
-      setError('Please enter a valid investment amount greater than 0.');
+      setError('Please enter a valid contribution/investment amount greater than 0.');
       return;
     }
     if (!Number.isFinite(numNav) || numNav <= 0) {
-      setError('Please enter a valid purchase NAV / price greater than 0.');
+      setError('Please enter a valid NAV / unit price greater than 0.');
       return;
     }
     if (!Number.isFinite(numUnits) || numUnits <= 0) {
@@ -3019,19 +3029,23 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
     setSubmitting(true);
     setError('');
     try {
+      const effectiveBuyPrice = isNpsHolding && numUnits > 0
+        ? Number((numAmount / numUnits).toFixed(6))
+        : numNav;
       await api('/investments', {
         method: 'POST',
         body: JSON.stringify({
           asset_name: holding.asset_name,
           category: holding.category,
-          buy_price: numNav,
+          buy_price: effectiveBuyPrice,
           current_price: Number(holding.current_price || numNav),
-          previous_close: holding.previous_close ?? null,
+          previous_close: isNpsHolding ? null : (holding.previous_close ?? null),
           quantity: numUnits,
           total_cost_override: numAmount,
           buy_date: date,
+          maturity_date: lot.maturity_date || null,
           platform: lot.platform || '',
-          ticker: holding.ticker || lot.ticker || '',
+          ticker: isNpsHolding ? '' : (holding.ticker || lot.ticker || ''),
           currency: curCode,
           is_sip: mode === 'sip' ? 1 : 0,
           sip_monthly: mode === 'sip' ? numAmount : Number(lot.sip_monthly || 0),
@@ -3040,11 +3054,13 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
           receiving_account_id: lot.receiving_account_id || null,
           receiving_account_name: lot.receiving_account_name || '',
           deduct_from_source: Boolean(deductFromSource && sourceAccountId),
-          notes: mode === 'sip' ? 'Manual SIP Installment' : 'Lumpsum Investment'
+          notes: isNpsHolding
+            ? (mode === 'sip' ? 'Manual NPS SIP Contribution' : 'Voluntary NPS Contribution')
+            : (mode === 'sip' ? 'Manual SIP Installment' : 'Lumpsum Investment')
         })
       });
       onSuccess(
-        `Recorded ${mode === 'sip' ? 'SIP installment' : 'lumpsum investment'} of ${money(numAmount, { currency: curCode })} (${numUnits} units) in ${holding.asset_name}${deductFromSource && matchedBank ? ` & deducted from ${matchedBank.name}` : ''}.`
+        `Recorded ${isNpsHolding ? 'NPS ' : ''}${mode === 'sip' ? 'SIP contribution' : 'lumpsum investment'} of ${money(numAmount, { currency: curCode })} (${numUnits} units) in ${holding.asset_name}${deductFromSource && matchedBank ? ` & deducted from ${matchedBank.name}` : ''}.`
       );
     } catch (err) {
       setError(err.message || 'Failed to record investment');
@@ -3057,14 +3073,16 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
       <form className="modal" onSubmit={handleSubmit} onClick={e => e.stopPropagation()} style={{ maxWidth: '520px' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
           <h2 style={{ margin: 0, fontSize: '18px', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span>➕</span> Record SIP / Lumpsum Buy
+            <span>➕</span> {isNpsHolding ? 'Record NPS Contribution / SIP' : 'Record SIP / Lumpsum Buy'}
           </h2>
           <span className="badge" style={{ background: '#0c4a6e', color: '#7dd3fc', border: '1px solid #0284c7', fontSize: '12px', padding: '2px 8px', borderRadius: '4px' }}>
             {holding.category}
           </span>
         </div>
         <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: '#94a3b8' }}>
-          Add a new SIP installment or lumpsum top-up for <strong style={{ color: '#f8fafc' }}>{holding.asset_name}</strong> and optionally deduct the invested amount from your bank account.
+          {isNpsHolding
+            ? <>Add a manual SIP or voluntary contribution for <strong style={{ color: '#f8fafc' }}>{holding.asset_name}</strong> and optionally deduct the contributed amount from your bank account.</>
+            : <>Add a new SIP installment or lumpsum top-up for <strong style={{ color: '#f8fafc' }}>{holding.asset_name}</strong> and optionally deduct the invested amount from your bank account.</>}
         </p>
 
         {error && <div className="error" style={{ marginBottom: '12px' }}>{error}</div>}
@@ -3084,7 +3102,7 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
               cursor: 'pointer'
             }}
           >
-            📅 SIP Installment
+            {isNpsHolding ? '📅 Monthly NPS SIP' : '📅 SIP Installment'}
           </button>
           <button
             type="button"
@@ -3100,19 +3118,19 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
               cursor: 'pointer'
             }}
           >
-            💰 Lumpsum
+            {isNpsHolding ? '💰 Voluntary Contribution' : '💰 Lumpsum'}
           </button>
         </div>
 
         <div className="form-grid" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
           <label>
-            <span>Amount Invested ({sym})</span>
+            <span>{isNpsHolding ? `Amount Contributed (${sym})` : `Amount Invested (${sym})`}</span>
             <input
               type="number"
               step="any"
               min="0.01"
               required
-              placeholder="e.g. 1500"
+              placeholder={isNpsHolding ? 'e.g. 5000' : 'e.g. 1500'}
               value={amount}
               onChange={e => handleAmountChange(e.target.value)}
             />
@@ -3120,16 +3138,18 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
 
           <label>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-              <span>Buy NAV / Price ({sym})</span>
-              <button
-                type="button"
-                className="secondary"
-                disabled={fetchingQuote}
-                onClick={handleFetchNav}
-                style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
-              >
-                {fetchingQuote ? '⏳...' : '⚡ Fetch Live'}
-              </button>
+              <span>{isNpsHolding ? `Effective NAV / Unit Value (${sym})` : `Buy NAV / Price (${sym})`}</span>
+              {!isNpsHolding && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={fetchingQuote}
+                  onClick={handleFetchNav}
+                  style={{ fontSize: '11px', padding: '2px 8px', whiteSpace: 'nowrap' }}
+                >
+                  {fetchingQuote ? '⏳...' : '⚡ Fetch Live'}
+                </button>
+              )}
             </div>
             <input
               type="number"
@@ -3143,11 +3163,11 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
           </label>
 
           <label>
-            <span>Units / Quantity Allotted</span>
+            <span>{isNpsHolding ? 'Units / Corpus Fraction Allotted' : 'Units / Quantity Allotted'}</span>
             <input
               type="number"
               step="any"
-              min="0.0001"
+              min="0.000001"
               required
               placeholder="Auto-calculated"
               value={units}
@@ -3200,7 +3220,7 @@ function BuyMoreInvestmentModal({ holding, bankAccounts, settings, onCancel, onS
         <div className="modal-actions" style={{ marginTop: '20px' }}>
           <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
           <button type="submit" disabled={submitting} style={{ background: '#0284c7', borderColor: '#0369a1' }}>
-            {submitting ? 'Saving...' : `Record ${mode === 'sip' ? 'SIP' : 'Lumpsum'}`}
+            {submitting ? 'Saving...' : (isNpsHolding ? (mode === 'sip' ? 'Record NPS SIP' : 'Record Contribution') : `Record ${mode === 'sip' ? 'SIP' : 'Lumpsum'}`)}
           </button>
         </div>
       </form>
@@ -3309,15 +3329,15 @@ function Dashboard({ settings, categories }) {
     data.liabilities.forEach(e => addDate(e.date_added));
     data.investments.forEach(e => addDate(e.buy_date));
     data.cashflow.forEach(e => addDate(e.date));
-    
+
     let allDates = Array.from(datesSet).sort((a, b) => a.localeCompare(b));
     if (allDates.length === 0) return [];
-    
+
     const dailyNetWorth = {};
     let runningAssets = 0, runningLiabilities = 0, runningInvestments = 0, runningCashflow = 0;
     const itemsByDate = {};
     for (const d of allDates) itemsByDate[d] = { a: [], l: [], i: [], cf: [] };
-    
+
     data.assets.forEach(e => { const k = e.date_added?.slice(0, 10); if (k && itemsByDate[k]) itemsByDate[k].a.push(e); });
     data.liabilities.forEach(e => { const k = e.date_added?.slice(0, 10); if (k && itemsByDate[k]) itemsByDate[k].l.push(e); });
     data.investments.forEach(e => { const k = e.buy_date?.slice(0, 10); if (k && itemsByDate[k]) itemsByDate[k].i.push(e); });
@@ -3328,7 +3348,7 @@ function Dashboard({ settings, categories }) {
       runningAssets += items.a.reduce((sum, item) => sum + convertValue(item.current_value, item.currency, settings), 0);
       runningLiabilities += items.l.reduce((sum, item) => sum + convertValue(item.current_value, item.currency, settings), 0);
       runningInvestments += items.i.reduce((sum, item) => sum + investmentCurrentValue(item, settings), 0);
-      
+
       // Only include unadjusted cashflow so transactions already applied to bank balances aren't double-counted
       const dayIncome = items.cf.filter(e => e.type === 'income' && !e.adjust_balance).reduce((sum, e) => sum + convertValue(e.amount, e.currency, settings), 0);
       const dayExpense = items.cf.filter(e => e.type === 'expense' && !e.adjust_balance).reduce((sum, e) => sum + convertValue(e.amount, e.currency, settings), 0);
@@ -3375,16 +3395,16 @@ function Dashboard({ settings, categories }) {
     }
 
     if (networthPeriod === 'week') {
-       const byWeek = {};
-       for (const d of filteredDates) {
-         const dObj = parseSafeDate(d);
-         if (!dObj) continue;
-         const day = dObj.getDay();
-         const monday = new Date(dObj);
-         monday.setDate(dObj.getDate() - (day === 0 ? 6 : day - 1));
-         byWeek[getLocalDateStr(monday)] = dailyNetWorth[d];
-       }
-       return Object.entries(byWeek).map(([key, nw]) => ({ date: key, netWorth: nw }));
+      const byWeek = {};
+      for (const d of filteredDates) {
+        const dObj = parseSafeDate(d);
+        if (!dObj) continue;
+        const day = dObj.getDay();
+        const monday = new Date(dObj);
+        monday.setDate(dObj.getDate() - (day === 0 ? 6 : day - 1));
+        byWeek[getLocalDateStr(monday)] = dailyNetWorth[d];
+      }
+      return Object.entries(byWeek).map(([key, nw]) => ({ date: key, netWorth: nw }));
     }
 
     return filteredDates.map(d => ({ date: d, netWorth: dailyNetWorth[d] }));
@@ -3463,26 +3483,26 @@ function Dashboard({ settings, categories }) {
   const investmentPerformanceChartData = useMemo(() => {
     const grouped = {};
     const now = new Date();
-    
+
     for (const inv of data.investments) {
       if (investmentPeriod !== 'all') {
         if (!inv.buy_date) continue; // Exclude if we are filtering by date but no date is present
         const d = new Date(inv.buy_date);
         if (investmentPeriod === 'week') {
-           const weekAgo = new Date(now); weekAgo.setDate(now.getDate() - 7);
-           if (d < weekAgo) continue;
+          const weekAgo = new Date(now); weekAgo.setDate(now.getDate() - 7);
+          if (d < weekAgo) continue;
         } else if (investmentPeriod === 'month') {
-           const monthAgo = new Date(now); monthAgo.setMonth(now.getMonth() - 1);
-           if (d < monthAgo) continue;
+          const monthAgo = new Date(now); monthAgo.setMonth(now.getMonth() - 1);
+          if (d < monthAgo) continue;
         } else if (investmentPeriod === 'year') {
-           const yearAgo = new Date(now); yearAgo.setFullYear(now.getFullYear() - 1);
-           if (d < yearAgo) continue;
+          const yearAgo = new Date(now); yearAgo.setFullYear(now.getFullYear() - 1);
+          if (d < yearAgo) continue;
         } else if (investmentPeriod === 'custom') {
-           if (investmentDates.start && new Date(inv.buy_date) < new Date(investmentDates.start)) continue;
-           if (investmentDates.end && new Date(inv.buy_date) > new Date(investmentDates.end)) continue;
+          if (investmentDates.start && new Date(inv.buy_date) < new Date(investmentDates.start)) continue;
+          if (investmentDates.end && new Date(inv.buy_date) > new Date(investmentDates.end)) continue;
         }
       }
-      
+
       const cat = normalizeInvestmentCategory(inv.category);
       if (!grouped[cat]) {
         grouped[cat] = { category: cat, invested_amount: 0, current_value: 0 };
@@ -3716,7 +3736,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
               <BarChart data={networthChart}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <XAxis dataKey="date" tickFormatter={(val) => formatDate(val, settings)} />
-                <YAxis tickFormatter={(val) => isPrivacyActive(settings) ? '•••' : (val >= 1000000 ? `${(val/1000000).toFixed(1)}M` : val >= 1000 ? `${(val/1000).toFixed(0)}k` : val)} />
+                <YAxis tickFormatter={(val) => isPrivacyActive(settings) ? '•••' : (val >= 1000000 ? `${(val / 1000000).toFixed(1)}M` : val >= 1000 ? `${(val / 1000).toFixed(0)}k` : val)} />
                 <Tooltip content={<PremiumTooltip settings={settings} />} cursor={{ fill: 'rgba(20, 184, 166, 0.08)' }} />
                 <Bar dataKey="netWorth" name="Net Worth" fill="#14b8a6" radius={[8, 8, 0, 0]} />
               </BarChart>
@@ -3796,7 +3816,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
               <BarChart data={cashflowChart}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <XAxis dataKey="date" tickFormatter={(val) => formatDate(val, settings)} />
-                <YAxis tickFormatter={(val) => isPrivacyActive(settings) ? '•••' : (val >= 1000000 ? `${(val/1000000).toFixed(1)}M` : val >= 1000 ? `${(val/1000).toFixed(0)}k` : val)} />
+                <YAxis tickFormatter={(val) => isPrivacyActive(settings) ? '•••' : (val >= 1000000 ? `${(val / 1000000).toFixed(1)}M` : val >= 1000 ? `${(val / 1000).toFixed(0)}k` : val)} />
                 <Tooltip content={<PremiumTooltip settings={settings} />} cursor={{ fill: 'rgba(20, 184, 166, 0.08)' }} />
                 <Bar dataKey="Income" fill="#10b981" radius={[8, 8, 0, 0]} />
                 <Bar dataKey="Expenses" fill="#ef4444" radius={[8, 8, 0, 0]} />
@@ -3815,7 +3835,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
               <BarChart data={investmentPerformanceChartData}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                 <XAxis dataKey="category" />
-                <YAxis tickFormatter={(val) => isPrivacyActive(settings) ? '•••' : (val >= 1000000 ? `${(val/1000000).toFixed(1)}M` : val >= 1000 ? `${(val/1000).toFixed(0)}k` : val)} />
+                <YAxis tickFormatter={(val) => isPrivacyActive(settings) ? '•••' : (val >= 1000000 ? `${(val / 1000000).toFixed(1)}M` : val >= 1000 ? `${(val / 1000).toFixed(0)}k` : val)} />
                 <Tooltip content={<PremiumTooltip settings={settings} />} cursor={{ fill: 'rgba(139, 92, 246, 0.08)' }} />
                 <Bar dataKey="invested_amount" fill="#64748b" name="Invested" radius={[8, 8, 0, 0]} />
                 <Bar dataKey="current_value" fill="#8b5cf6" name="Current Value" radius={[8, 8, 0, 0]} />
@@ -3834,9 +3854,9 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
 
         const defaultLayout = ['stats', 'breakdown', 'goals', 'networth_chart', 'asset_chart', 'cashflow_chart', 'investment_chart', 'recent_transactions'];
         let currentLayout = [...defaultLayout];
-        try { if (settings.dashboard_layout) currentLayout = JSON.parse(settings.dashboard_layout); } catch(e) {}
+        try { if (settings.dashboard_layout) currentLayout = JSON.parse(settings.dashboard_layout); } catch (e) { }
         if (!currentLayout.includes('recent_transactions')) currentLayout.push('recent_transactions');
-        
+
         // Ensure breakdown is ALWAYS right after stats (visually it drops down from the cards)
         currentLayout = currentLayout.filter(k => k !== 'breakdown');
         const statsIdx = currentLayout.indexOf('stats');
@@ -3845,14 +3865,14 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
         } else {
           currentLayout.unshift('breakdown');
         }
-        
+
         // Backfill any other missing widgets
         const activeSet = new Set(currentLayout);
         defaultLayout.forEach(k => { if (!activeSet.has(k)) currentLayout.push(k); });
 
         const result = [];
         let chartBuffer = [];
-        
+
         const flushCharts = () => {
           if (chartBuffer.length > 0) {
             result.push(<div key={`charts-${result.length}`} className="charts">{chartBuffer}</div>);
@@ -3871,7 +3891,7 @@ Investment P&L:     ${money(snap.investment_pnl, settings)}
           }
         });
         flushCharts();
-        
+
         return result;
       })()}
 
@@ -3926,7 +3946,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
   const loadCloudStatus = () => {
     api('/backup/status').then(res => {
       if (res?.success) setCloudSyncStatus(res);
-    }).catch(() => {});
+    }).catch(() => { });
   };
 
   useEffect(() => {
@@ -3955,7 +3975,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
           if (setUser) setUser(res.user);
         }
       })
-      .catch(() => {});
+      .catch(() => { });
   }, []);
 
   async function handleUpdateProfile(e) {
@@ -4082,19 +4102,19 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
       assets.forEach(a => { if (a.currency && a.currency !== settings.currency) currencies.add(a.currency) });
       liabilities.forEach(l => { if (l.currency && l.currency !== settings.currency) currencies.add(l.currency) });
       investments.forEach(i => { if (i.currency && i.currency !== settings.currency) currencies.add(i.currency) });
-      
+
       const symbols = Array.from(currencies).join(',');
       if (!symbols) {
         alert("No foreign currencies found in your assets, liabilities, or investments!");
         setFetchingRates(false);
         return;
       }
-      
+
       const rates = await api(`/settings/live-rates?base=${settings.currency}&symbols=${symbols}`);
-      
+
       let currentRates = {};
-      try { currentRates = JSON.parse(settings.exchange_rates || '{}'); } catch(e) {}
-      
+      try { currentRates = JSON.parse(settings.exchange_rates || '{}'); } catch (e) { }
+
       const newRates = { ...currentRates, ...rates };
       const newRatesJson = JSON.stringify(newRates, null, 2);
       const nextSettings = { ...settings, exchange_rates: newRatesJson };
@@ -4106,7 +4126,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
       const summary = Object.entries(rates).map(([k, v]) => `1 ${k} = ${Number(v).toFixed(2)} ${settings.currency || 'INR'}`).join(', ');
       if (summary) showToast(`✓ Live exchange rates updated (${summary})`, 'success');
       else showToast('Could not fetch updated exchange rates right now.', 'info');
-      
+
     } catch (e) {
       alert("Failed to fetch live rates: " + e.message);
     }
@@ -4194,8 +4214,8 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
     <section className="page settings-page">
       <div className="page-head">
         <h1>Settings</h1>
-        <button 
-          onClick={saveSettings} 
+        <button
+          onClick={saveSettings}
           disabled={saving}
           style={saveSuccess ? { backgroundColor: '#10b981', borderColor: '#10b981', color: '#fff', transform: 'scale(1.05)', transition: 'all 0.3s ease' } : { transition: 'all 0.3s ease' }}
         >
@@ -4301,13 +4321,13 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
               </small>
             </div>
           </div>
-          
+
           <div className="app-info-section about-networth-card">
             <h3 className="about-networth-title">
               <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
               About NetWorth Tracker
             </h3>
-            
+
             <div className="about-grid">
               <div>
                 <h4 className="about-section-heading">Core Features</h4>
@@ -4321,7 +4341,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                   <li>Secure Local Database & Background Auto-Updates</li>
                 </ul>
               </div>
-              
+
               <div>
                 <h4 className="about-section-heading">Message from the Developer</h4>
                 <div className="about-dev-quote">
@@ -4329,14 +4349,14 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                 </div>
               </div>
             </div>
-            
+
             <div className="about-footer">
               <div className="about-version-text">
                 Version {typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.5.6'} • Built with ❤️
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                 {updateStatus?.status === 'downloaded' && (
-                  <button 
+                  <button
                     className="cloud-btn primary"
                     style={{ background: '#10b981', color: '#fff', fontSize: '12px', padding: '6px 14px', borderRadius: '8px', fontWeight: 'bold' }}
                     onClick={() => window.electronAPI?.restartAndInstall()}
@@ -4382,8 +4402,8 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                   </div>
                 )}
                 {window.electronAPI?.checkForUpdates ? (
-                  <button 
-                    className="secondary about-check-btn" 
+                  <button
+                    className="secondary about-check-btn"
                     style={{ fontSize: '12px', padding: '6px 12px', height: '32px', minHeight: '32px' }}
                     disabled={checkingUpdate || updateStatus?.status === 'downloading'}
                     onClick={async () => {
@@ -4405,7 +4425,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                   </button>
                 ) : (
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span 
+                    <span
                       style={{ fontSize: '0.78rem', padding: '5px 12px', borderRadius: '12px', background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.3)', cursor: 'pointer' }}
                       onClick={() => alert('☁️ Cloud Live-Sync Active!\n\nYour mobile app loads live from Render. Any future update or feature added to the app appears on your phone automatically on every launch with zero downloads required.')}
                     >
@@ -4521,7 +4541,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
             <h3>Cloud Integrations</h3>
             <p className="muted">Connect your Google Drive or Dropbox to safely backup your database.</p>
           </div>
-          
+
           <div className="cloud-provider-card">
             <div className="cloud-card-header">
               <h4 className="cloud-provider-title">Google Drive</h4>
@@ -4616,8 +4636,8 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                   {cloudSyncStatus?.hasPendingSync
                     ? '⏳ Pending offline sync (will upload automatically when online)'
                     : cloudSyncStatus?.lastSyncAt
-                    ? `✓ Last synced: ${new Date(cloudSyncStatus.lastSyncAt).toLocaleString()}`
-                    : '✓ Auto-sync active'}
+                      ? `✓ Last synced: ${new Date(cloudSyncStatus.lastSyncAt).toLocaleString()}`
+                      : '✓ Auto-sync active'}
                 </span>
               </div>
             )}
@@ -4714,7 +4734,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
               >
                 📥 Export Portfolio (JSON)
               </button>
-              
+
               <label className="cloud-btn secondary" style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', margin: 0 }}>
                 📤 Import Portfolio (JSON)
                 <input
@@ -4831,11 +4851,11 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
             {(() => {
               const defaultLayout = ['stats', 'breakdown', 'goals', 'networth_chart', 'asset_chart', 'cashflow_chart', 'investment_chart', 'recent_transactions'];
               let currentLayout = defaultLayout;
-              try { if (settings.dashboard_layout) currentLayout = JSON.parse(settings.dashboard_layout); } catch(e) {}
+              try { if (settings.dashboard_layout) currentLayout = JSON.parse(settings.dashboard_layout); } catch (e) { }
               // ensure no missing keys
               const activeSet = new Set(currentLayout);
               defaultLayout.forEach(k => { if (!activeSet.has(k)) currentLayout.push(k); });
-              
+
               const move = (idx, dir) => {
                 const newLayout = [...currentLayout];
                 const tmp = newLayout[idx];
@@ -4843,7 +4863,7 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                 newLayout[idx + dir] = tmp;
                 setSettings({ ...settings, dashboard_layout: JSON.stringify(newLayout) });
               };
-              
+
               return currentLayout.map((key, idx) => (
                 <div key={key} className="layout-item-card">
                   <span className="layout-item-name">{key.replace('_', ' ')}</span>
@@ -4862,17 +4882,17 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
         <div className="settings-exchange-panel">
           <label className="settings-field-label">Exchange Rates (JSON)
             <p className="muted exchange-rates-desc">
-              Define manual exchange rates against your Base Currency ({settings.currency}). 
-              <br/>Example: if Base is USD and you own INR assets: <code className="exchange-code-badge">{`{"INR": 0.012}`}</code>
+              Define manual exchange rates against your Base Currency ({settings.currency}).
+              <br />Example: if Base is USD and you own INR assets: <code className="exchange-code-badge">{`{"INR": 0.012}`}</code>
             </p>
-            <textarea 
+            <textarea
               rows={5}
               className="exchange-rates-textarea"
-              value={settings.exchange_rates || '{}'} 
+              value={settings.exchange_rates || '{}'}
               onChange={e => setSettings({ ...settings, exchange_rates: e.target.value })}
             />
-            <button 
-              type="button" 
+            <button
+              type="button"
               className="secondary exchange-rates-fetch-btn"
               onClick={fetchLiveRates}
               disabled={fetchingRates}
@@ -4968,7 +4988,7 @@ function PortfolioTracker({ settings, categories }) {
       const result = await api('/investments/sync-prices', { method: 'POST', timeoutMs: 90000 });
       try {
         localStorage.setItem('last_price_sync_at_' + getActiveUserNamespace(), String(Date.now()));
-      } catch (_) {}
+      } catch (_) { }
       if (result.updated > 0) {
         await load();
         setGraphRefresh((value) => value + 1);
@@ -5013,7 +5033,7 @@ function PortfolioTracker({ settings, categories }) {
         if (Date.now() - lastSync > 15 * 60 * 1000) {
           await syncPrices(true);
         }
-      } catch (_) {}
+      } catch (_) { }
     })();
     return () => { cancelled = true; };
   }, []);
@@ -5045,7 +5065,7 @@ function PortfolioTracker({ settings, categories }) {
       const enteredInvested = Number(payload.buy_price || 0);
       const enteredValuation = Number(payload.current_price || enteredInvested);
 
-      if (units > 1 && enteredInvested > units) {
+      if (units > 0 && Math.abs(units - 1) > 1e-6) {
         payload.quantity = units;
         payload.buy_price = Number((enteredInvested / units).toFixed(6));
         payload.current_price = Number((enteredValuation / units).toFixed(6));
@@ -5099,14 +5119,15 @@ function PortfolioTracker({ settings, categories }) {
 
   const prepareLotForEditing = (lot) => {
     if (!lot) return null;
-    if (isNps(lot.category) && Number(lot.quantity) > 1) {
+    if (isNps(lot.category) && Number(lot.quantity) > 0 && Math.abs(Number(lot.quantity) - 1) > 1e-6) {
       const totalOrig = Number((Number(lot.buy_price || 0) * Number(lot.quantity)).toFixed(2));
       return {
         ...lot,
         buy_price: totalOrig,
         current_price: Number((Number(lot.current_price || 0) * Number(lot.quantity)).toFixed(2)),
         _original_invested: totalOrig,
-        deduct_from_source: false
+        deduct_from_source: false,
+        deduct_date: getLocalDateStr()
       };
     }
     const origCost = isFdorRd(lot.category)
@@ -5377,10 +5398,10 @@ function PortfolioTracker({ settings, categories }) {
         </div>
       </div>
       {error && <div className="error">{error}</div>}
-      
+
       <CrudSummary title="Portfolio" rows={rows} settings={settings} />
       <PerformanceGraph config={performanceConfig} settings={settings} refreshKey={graphRefresh} liveRows={rows} />
-      
+
       <div className="card" style={{ marginTop: '20px', padding: 0, overflow: 'hidden' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '14px 20px', borderBottom: '1px solid #1e293b', flexWrap: 'wrap', gap: '10px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -5473,8 +5494,8 @@ function PortfolioTracker({ settings, categories }) {
 
                 return (
                   <React.Fragment key={p.asset_name + '_' + (p.currency || '')}>
-                    <tr 
-                      style={{ cursor: 'pointer', borderBottom: '1px solid #1e293b' }} 
+                    <tr
+                      style={{ cursor: 'pointer', borderBottom: '1px solid #1e293b' }}
                       onClick={() => setExpandedAsset(expandedAsset === p.asset_name + '_' + (p.currency || '') ? null : p.asset_name + '_' + (p.currency || ''))}
                     >
                       <td style={{ fontWeight: 500 }}>
@@ -5553,13 +5574,13 @@ function PortfolioTracker({ settings, categories }) {
                                 borderRadius: '6px',
                                 cursor: 'pointer'
                               }}
-                              title="Record SIP installment or lumpsum top-up"
+                              title={isNps(p.category) ? 'Record NPS SIP or voluntary contribution' : 'Record SIP installment or lumpsum top-up'}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setBuyMoreModal(p);
                               }}
                             >
-                              ➕ SIP / Buy
+                              {isNps(p.category) ? '➕ Contribute / SIP' : '➕ SIP / Buy'}
                             </button>
                           )}
                           <button
@@ -5612,7 +5633,7 @@ function PortfolioTracker({ settings, categories }) {
                         </div>
                       </td>
                     </tr>
-                    
+
                     {expandedAsset === p.asset_name + '_' + (p.currency || '') && p.lots.map(lot => {
                       const lotQty = Number(lot.quantity || 1);
                       const lotDayPnl = p.has_day_data ? (Number(p.current_price || 0) - Number(p.previous_close)) * lotQty : 0;
@@ -5719,10 +5740,10 @@ function PortfolioTracker({ settings, categories }) {
                                 💸 Sell
                               </button>
                               <button className="icon-btn edit" onClick={() => setEditing(prepareLotForEditing(lot))}>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" /></svg>
                               </button>
                               <button className="icon-btn delete" onClick={() => remove(lot.id)}>
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg>
                               </button>
                             </div>
                           </td>
@@ -5759,17 +5780,17 @@ function PortfolioTracker({ settings, categories }) {
       </div>
 
       {editing && (
-        <Modal 
-          title={`${editing.id ? 'Edit' : 'Add'} ${isRd(editing.category) ? 'Recurring Deposit (RD)' : isFd(editing.category) ? 'Fixed Deposit (FD)' : isBond(editing.category) ? 'Bond / Debenture' : isNps(editing.category) ? 'National Pension System (NPS)' : 'Investment Lot'}`} 
-          fields={fields} 
-          initial={editing} 
-          onCancel={() => setEditing(null)} 
-          onSave={save} 
-          settings={settings} 
+        <Modal
+          title={`${editing.id ? 'Edit' : 'Add'} ${isRd(editing.category) ? 'Recurring Deposit (RD)' : isFd(editing.category) ? 'Fixed Deposit (FD)' : isBond(editing.category) ? 'Bond / Debenture' : isNps(editing.category) ? 'National Pension System (NPS)' : 'Investment Lot'}`}
+          fields={fields}
+          initial={editing}
+          onCancel={() => setEditing(null)}
+          onSave={save}
+          settings={settings}
         />
       )}
       {updatingPrice && (
-        <UpdatePriceModal 
+        <UpdatePriceModal
           asset={updatingPrice}
           settings={settings}
           onCancel={() => setUpdatingPrice(null)}
@@ -6185,7 +6206,7 @@ function Subscriptions({ settings, categories }) {
                 </select>
               </label>
               <label>Next Due Date<input type="date" required value={form.next_due_date} onChange={e => setForm({ ...form, next_due_date: e.target.value })} /></label>
-              
+
               <div className="modal-actions">
                 <button type="button" className="secondary" onClick={() => setForm(null)}>Cancel</button>
                 <button type="submit" className="primary">Save</button>
@@ -6211,7 +6232,7 @@ function ForecastManager({ settings }) {
       }
     }
   }, [subTab]);
-  
+
   // Real database balances
   const [loading, setLoading] = useState(true);
   const [netWorth, setNetWorth] = useState(0);
@@ -6219,13 +6240,13 @@ function ForecastManager({ settings }) {
   const [totalLiabilities, setTotalLiabilities] = useState(0);
   const [monthlySavings, setMonthlySavings] = useState(25000);
   const [monthlyExpenses, setMonthlyExpenses] = useState(50000);
-  
+
   // Tab 1: Net Worth Forecast State
   const [forecastHorizon, setForecastHorizon] = useState(24); // months: 12, 24, 36, 60
   const [annualRoi, setAnnualRoi] = useState(12.0); // % expected return
   const [isCustomStartNw, setIsCustomStartNw] = useState(false);
   const [customStartNw, setCustomStartNw] = useState(0);
-  
+
   // Tab 2: Target Goal Calculator State
   const [targetAmount, setTargetAmount] = useState(10000000); // default ₹1 Cr
   const [targetYears, setTargetYears] = useState(2); // 1, 2, 3, 5
@@ -6353,14 +6374,14 @@ function ForecastManager({ settings }) {
   const targetR_mo = (Number(targetRoi || 0) / 100) / 12;
   const fvStartForTarget = startVal * Math.pow(1 + targetR_mo, targetMonths);
   const targetGap = Math.max(0, targetAmount - fvStartForTarget);
-  
+
   const fvifa = targetR_mo > 0 ? ((Math.pow(1 + targetR_mo, targetMonths) - 1) / targetR_mo) : targetMonths;
   const requiredMonthlyPmt = Math.round(fvifa > 0 ? targetGap / fvifa : 0);
-  
+
   const currentPmtNum = Number(currentContribution || 0);
   const deltaMonthlyPmt = requiredMonthlyPmt - currentPmtNum;
   const addPercentage = currentPmtNum > 0 ? ((requiredMonthlyPmt - currentPmtNum) / currentPmtNum) * 100 : 100;
-  
+
   const projectedWithCurrent = Math.round(fvStartForTarget + (targetR_mo > 0 ? currentPmtNum * ((Math.pow(1 + targetR_mo, targetMonths) - 1) / targetR_mo) : currentPmtNum * targetMonths));
   const surplus = Math.max(0, projectedWithCurrent - targetAmount);
 
@@ -7172,8 +7193,8 @@ function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
   const monthlyInterest = Math.round((balance * (rate / 100 / 12)) * 100) / 100;
   const principal = Math.max(0, Math.round((emi - monthlyInterest) * 100) / 100);
   const newBalance = Math.max(0, Math.round((balance - principal) * 100) / 100);
-  const remainingEmis = liability.remaining_emis !== null && liability.remaining_emis !== undefined 
-    ? Math.max(0, Number(liability.remaining_emis) - 1) 
+  const remainingEmis = liability.remaining_emis !== null && liability.remaining_emis !== undefined
+    ? Math.max(0, Number(liability.remaining_emis) - 1)
     : null;
 
   async function submit(e) {
@@ -7231,11 +7252,11 @@ function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
             <input type="date" value={date} onChange={e => setDate(e.target.value)} required />
           </label>
           <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: '10px', marginTop: '8px', cursor: 'pointer' }}>
-            <input 
-              type="checkbox" 
-              checked={syncCashflow} 
-              onChange={e => setSyncCashflow(e.target.checked)} 
-              style={{ width: 'auto', margin: 0 }} 
+            <input
+              type="checkbox"
+              checked={syncCashflow}
+              onChange={e => setSyncCashflow(e.target.checked)}
+              style={{ width: 'auto', margin: 0 }}
             />
             <span style={{ fontSize: '14px', color: '#e2e8f0' }}>
               Also record in Cashflow as expense (Category: EMI/Loan Payments)
@@ -7318,11 +7339,11 @@ function ForecloseModal({ liability, settings, onCancel, onConfirm }) {
             <input type="date" value={date} onChange={e => setDate(e.target.value)} required />
           </label>
           <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: '10px', marginTop: '8px', cursor: 'pointer' }}>
-            <input 
-              type="checkbox" 
-              checked={syncCashflow} 
-              onChange={e => setSyncCashflow(e.target.checked)} 
-              style={{ width: 'auto', margin: 0 }} 
+            <input
+              type="checkbox"
+              checked={syncCashflow}
+              onChange={e => setSyncCashflow(e.target.checked)}
+              style={{ width: 'auto', margin: 0 }}
             />
             <span style={{ fontSize: '14px', color: '#e2e8f0' }}>
               Also log as Expense in Cashflow (Category: EMI/Loan Payments)
@@ -7419,10 +7440,10 @@ function DebtPlanner({ settings, categories }) {
       }
 
       isDebtFree = debts.every(d => d.balance <= 0);
-      payoffSchedule.push({ 
-        month: months, 
-        Remaining: debts.reduce((s,d) => s + Math.max(0, d.balance), 0),
-        'Interest Paid': totalInterest 
+      payoffSchedule.push({
+        month: months,
+        Remaining: debts.reduce((s, d) => s + Math.max(0, d.balance), 0),
+        'Interest Paid': totalInterest
       });
     }
 
@@ -7520,20 +7541,20 @@ function DebtPlanner({ settings, categories }) {
                 </div>
 
                 <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', paddingTop: '10px', borderTop: '1px solid #1e293b' }}>
-                  <button 
+                  <button
                     style={{ background: '#10b981', borderColor: '#10b981', color: '#fff', fontSize: '13px', padding: '6px 14px', flex: 1, fontWeight: 'bold' }}
                     onClick={() => setPayingDebt(debt)}
                   >
                     ✓ Pay EMI
                   </button>
-                  <button 
+                  <button
                     className="secondary"
                     style={{ fontSize: '13px', padding: '6px 12px' }}
                     onClick={() => setForeclosingDebt(debt)}
                   >
                     Foreclose
                   </button>
-                  <button 
+                  <button
                     className="secondary"
                     style={{ fontSize: '13px', padding: '6px 10px' }}
                     onClick={() => setEditingDebt(debt)}
@@ -7546,14 +7567,14 @@ function DebtPlanner({ settings, categories }) {
           </div>
         </div>
       )}
-      
+
       <div className="budget-layout">
         <Chart title="Debt Payoff Timeline" height={400}>
           <AreaChart data={results.payoffSchedule}>
             <defs>
               <linearGradient id="colorRemaining" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor="#ef4444" stopOpacity={0.3}/>
-                <stop offset="95%" stopColor="#ef4444" stopOpacity={0}/>
+                <stop offset="5%" stopColor="#ef4444" stopOpacity={0.3} />
+                <stop offset="95%" stopColor="#ef4444" stopOpacity={0} />
               </linearGradient>
             </defs>
             <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
@@ -7564,7 +7585,7 @@ function DebtPlanner({ settings, categories }) {
             <Line type="monotone" dataKey="Interest Paid" stroke="#f59e0b" strokeWidth={2} dot={false} />
           </AreaChart>
         </Chart>
-        
+
         <div className="budget-breakdown card">
           <h3>Payoff Plan</h3>
           <div className="budget-metrics" style={{ gridTemplateColumns: '1fr', marginTop: '14px' }}>
@@ -7581,7 +7602,7 @@ function DebtPlanner({ settings, categories }) {
               <span className="bad">{money(results.totalInterest, settings)}</span>
             </div>
           </div>
-          
+
           <h3 style={{ marginTop: '24px', marginBottom: '14px' }}>Strategy</h3>
           <div style={{ display: 'grid', gap: '12px' }}>
             <label style={{ display: 'grid' }}>Method
@@ -7590,7 +7611,7 @@ function DebtPlanner({ settings, categories }) {
                 <option value="snowball">Snowball (Lowest Balance First)</option>
               </select>
             </label>
-            <label style={{ display: 'grid' }}>Extra Monthly Payment 
+            <label style={{ display: 'grid' }}>Extra Monthly Payment
               <input type="number" value={extraPayment} onChange={e => setExtraPayment(Number(e.target.value))} />
             </label>
           </div>
@@ -7598,7 +7619,7 @@ function DebtPlanner({ settings, categories }) {
       </div>
 
       {payingDebt && (
-        <PayEmiModal 
+        <PayEmiModal
           liability={payingDebt}
           settings={settings}
           onCancel={() => setPayingDebt(null)}
@@ -7868,7 +7889,7 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
 
   useEffect(() => {
     if (!assets || assets.length === 0) {
-      api('/assets').then(res => setAssetList(res || [])).catch(() => {});
+      api('/assets').then(res => setAssetList(res || [])).catch(() => { });
     } else {
       setAssetList(assets);
     }
@@ -8011,8 +8032,8 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
   const baseCategories = txType === 'income'
     ? (categories?.income || ['Salary', 'Freelance', 'Rental', 'Dividends', 'Interest', 'Business', 'Other'])
     : txType === 'expense'
-    ? (categories?.expense || ['Housing', 'Food', 'Transport', 'EMI/Loan Payments', 'Subscriptions', 'Medical', 'Utilities', 'Entertainment', 'Shopping', 'Insurance', 'Other'])
-    : (categories?.transfer || ['Transfer', 'Trading Account Fund', 'Stock Broker Deposit', 'Investment Deposit', 'ATM Cash Withdrawal', 'Wallet Top-up', 'Credit Card Payment', 'Savings Transfer', 'Other Transfer']);
+      ? (categories?.expense || ['Housing', 'Food', 'Transport', 'EMI/Loan Payments', 'Subscriptions', 'Medical', 'Utilities', 'Entertainment', 'Shopping', 'Insurance', 'Other'])
+      : (categories?.transfer || ['Transfer', 'Trading Account Fund', 'Stock Broker Deposit', 'Investment Deposit', 'ATM Cash Withdrawal', 'Wallet Top-up', 'Credit Card Payment', 'Savings Transfer', 'Other Transfer']);
 
   const currentCategories = form.category && !baseCategories.includes(form.category)
     ? [form.category, ...baseCategories]
@@ -8158,12 +8179,12 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                     <label style={{ fontSize: '12px' }}>Account Name
-                      <input 
-                        type="text" 
-                        required 
-                        placeholder="e.g. Kotak Mahindra Bank" 
-                        value={newSourceName} 
-                        onChange={e => setNewSourceName(e.target.value)} 
+                      <input
+                        type="text"
+                        required
+                        placeholder="e.g. Kotak Mahindra Bank"
+                        value={newSourceName}
+                        onChange={e => setNewSourceName(e.target.value)}
                       />
                     </label>
                     <label style={{ fontSize: '12px' }}>Category
@@ -8186,12 +8207,12 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                     <label style={{ fontSize: '12px' }}>Broker / Account Name
-                      <input 
-                        type="text" 
-                        required 
-                        placeholder="e.g. Stock Broker Sahi or Dhan" 
-                        value={newDestName} 
-                        onChange={e => setNewDestName(e.target.value)} 
+                      <input
+                        type="text"
+                        required
+                        placeholder="e.g. Stock Broker Sahi or Dhan"
+                        value={newDestName}
+                        onChange={e => setNewDestName(e.target.value)}
                       />
                     </label>
                     <label style={{ fontSize: '12px' }}>Category
@@ -8232,12 +8253,12 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                     <label style={{ fontSize: '12px' }}>Account Name
-                      <input 
-                        type="text" 
-                        required 
-                        placeholder="e.g. Stock Broker Sahi" 
-                        value={newSourceName} 
-                        onChange={e => setNewSourceName(e.target.value)} 
+                      <input
+                        type="text"
+                        required
+                        placeholder="e.g. Stock Broker Sahi"
+                        value={newSourceName}
+                        onChange={e => setNewSourceName(e.target.value)}
                       />
                     </label>
                     <label style={{ fontSize: '12px' }}>Category
@@ -8310,8 +8331,8 @@ function TransactionModal({ initial, assets = [], categories, settings, onCancel
             {txType === 'transfer'
               ? 'Automatically update both account balances (deduct source, credit destination)'
               : txType === 'expense'
-              ? 'Automatically deduct amount from the selected bank account balance'
-              : 'Automatically add amount to the selected bank account balance'}
+                ? 'Automatically deduct amount from the selected bank account balance'
+                : 'Automatically add amount to the selected bank account balance'}
           </label>
         </div>
 
@@ -8913,86 +8934,86 @@ function CashflowManager({ settings, categories, onOpenCsvImport, onOpenStatemen
         />
         <div ref={tableWrapRef} className="table-wrap cashflow-table-wrap">
           <table style={{ width: '100%', minWidth: '650px', borderCollapse: 'collapse', fontSize: '13px' }}>
-          <thead>
-            <tr style={{ background: '#0f172a', borderBottom: '1px solid #334155', textAlign: 'left' }}>
-              <th style={{ padding: '12px 14px' }}>Date</th>
-              <th style={{ padding: '12px 14px' }}>Type</th>
-              <th style={{ padding: '12px 14px' }}>Category</th>
-              <th style={{ padding: '12px 14px' }}>Description / Account Flow</th>
-              <th style={{ padding: '12px 14px', textAlign: 'right' }}>Amount</th>
-              <th style={{ padding: '12px 14px', textAlign: 'center' }}>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {paginatedTransactions.length === 0 ? (
-              <tr>
-                <td colSpan={6} style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>
-                  {items.length === 0 ? 'No transactions recorded yet.' : 'No transactions found matching your filters.'}
-                </td>
+            <thead>
+              <tr style={{ background: '#0f172a', borderBottom: '1px solid #334155', textAlign: 'left' }}>
+                <th style={{ padding: '12px 14px' }}>Date</th>
+                <th style={{ padding: '12px 14px' }}>Type</th>
+                <th style={{ padding: '12px 14px' }}>Category</th>
+                <th style={{ padding: '12px 14px' }}>Description / Account Flow</th>
+                <th style={{ padding: '12px 14px', textAlign: 'right' }}>Amount</th>
+                <th style={{ padding: '12px 14px', textAlign: 'center' }}>Actions</th>
               </tr>
-            ) : (
-              paginatedTransactions.map(tx => (
-                <tr key={tx.id} style={{ borderBottom: '1px solid #1e293b' }}>
-                  <td style={{ padding: '12px 14px', whiteSpace: 'nowrap', color: '#94a3b8' }}>{formatDate(tx.date, settings)}</td>
-                  <td style={{ padding: '12px 14px' }}>
-                    <span style={{
-                      padding: '3px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 600,
-                      background: tx.type === 'income' ? 'rgba(16, 185, 129, 0.15)' : tx.type === 'transfer' ? 'rgba(56, 189, 248, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                      color: tx.type === 'income' ? '#10b981' : tx.type === 'transfer' ? '#38bdf8' : '#ef4444'
-                    }}>
-                      {tx.type === 'income' ? 'Income' : tx.type === 'transfer' ? 'Transfer ⇄' : 'Expense'}
-                    </span>
-                  </td>
-                  <td style={{ padding: '12px 14px', fontWeight: 500 }}>{tx.category}</td>
-                  <td style={{ padding: '12px 14px' }}>
-                    <div style={{ color: '#f8fafc', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                      <span>{tx.description || '-'}</span>
-                      {(tx._offlineQueued || String(tx.id).startsWith('offline_')) && (
-                        <span style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '10px', background: 'rgba(245, 158, 11, 0.18)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.35)' }}>
-                          ⏳ Pending Sync
-                        </span>
-                      )}
-                    </div>
-                    {tx.type === 'transfer' ? (
-                      <div style={{ marginTop: '3px', fontSize: '11px', color: '#38bdf8' }}>
-                        <span style={{ color: '#94a3b8' }}>From:</span> <strong>{tx.account_name || 'Account'}</strong> ➔ <span style={{ color: '#94a3b8' }}>To:</span> <strong>{tx.to_account_name || 'Account'}</strong>
-                      </div>
-                    ) : tx.account_name ? (
-                      <div style={{ marginTop: '3px', fontSize: '11px', color: '#64748b' }}>
-                        {tx.type === 'expense' ? 'Paid from: ' : 'Deposited to: '}
-                        <strong style={{ color: '#94a3b8' }}>{tx.account_name}</strong>
-                      </div>
-                    ) : null}
-                  </td>
-                  <td style={{
-                    padding: '12px 14px', textAlign: 'right', fontWeight: 'bold', fontSize: '14px',
-                    color: tx.type === 'income' ? '#10b981' : tx.type === 'transfer' ? '#38bdf8' : '#ef4444'
-                  }}>
-                    {tx.type === 'income' ? '+' : tx.type === 'transfer' ? '⇄ ' : '-'}{money(tx.amount, settings)}
-                  </td>
-                  <td style={{ padding: '12px 14px', textAlign: 'center' }}>
-                    <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
-                      <button
-                        className="secondary"
-                        style={{ padding: '3px 8px', fontSize: '11px' }}
-                        onClick={() => setEditingTx(tx)}
-                      >
-                        Edit
-                      </button>
-                      <button
-                        className="danger"
-                        style={{ padding: '3px 8px', fontSize: '11px' }}
-                        onClick={() => handleDelete(tx.id)}
-                      >
-                        Delete
-                      </button>
-                    </div>
+            </thead>
+            <tbody>
+              {paginatedTransactions.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>
+                    {items.length === 0 ? 'No transactions recorded yet.' : 'No transactions found matching your filters.'}
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
+              ) : (
+                paginatedTransactions.map(tx => (
+                  <tr key={tx.id} style={{ borderBottom: '1px solid #1e293b' }}>
+                    <td style={{ padding: '12px 14px', whiteSpace: 'nowrap', color: '#94a3b8' }}>{formatDate(tx.date, settings)}</td>
+                    <td style={{ padding: '12px 14px' }}>
+                      <span style={{
+                        padding: '3px 8px', borderRadius: '12px', fontSize: '11px', fontWeight: 600,
+                        background: tx.type === 'income' ? 'rgba(16, 185, 129, 0.15)' : tx.type === 'transfer' ? 'rgba(56, 189, 248, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                        color: tx.type === 'income' ? '#10b981' : tx.type === 'transfer' ? '#38bdf8' : '#ef4444'
+                      }}>
+                        {tx.type === 'income' ? 'Income' : tx.type === 'transfer' ? 'Transfer ⇄' : 'Expense'}
+                      </span>
+                    </td>
+                    <td style={{ padding: '12px 14px', fontWeight: 500 }}>{tx.category}</td>
+                    <td style={{ padding: '12px 14px' }}>
+                      <div style={{ color: '#f8fafc', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <span>{tx.description || '-'}</span>
+                        {(tx._offlineQueued || String(tx.id).startsWith('offline_')) && (
+                          <span style={{ fontSize: '10px', padding: '2px 6px', borderRadius: '10px', background: 'rgba(245, 158, 11, 0.18)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.35)' }}>
+                            ⏳ Pending Sync
+                          </span>
+                        )}
+                      </div>
+                      {tx.type === 'transfer' ? (
+                        <div style={{ marginTop: '3px', fontSize: '11px', color: '#38bdf8' }}>
+                          <span style={{ color: '#94a3b8' }}>From:</span> <strong>{tx.account_name || 'Account'}</strong> ➔ <span style={{ color: '#94a3b8' }}>To:</span> <strong>{tx.to_account_name || 'Account'}</strong>
+                        </div>
+                      ) : tx.account_name ? (
+                        <div style={{ marginTop: '3px', fontSize: '11px', color: '#64748b' }}>
+                          {tx.type === 'expense' ? 'Paid from: ' : 'Deposited to: '}
+                          <strong style={{ color: '#94a3b8' }}>{tx.account_name}</strong>
+                        </div>
+                      ) : null}
+                    </td>
+                    <td style={{
+                      padding: '12px 14px', textAlign: 'right', fontWeight: 'bold', fontSize: '14px',
+                      color: tx.type === 'income' ? '#10b981' : tx.type === 'transfer' ? '#38bdf8' : '#ef4444'
+                    }}>
+                      {tx.type === 'income' ? '+' : tx.type === 'transfer' ? '⇄ ' : '-'}{money(tx.amount, settings)}
+                    </td>
+                    <td style={{ padding: '12px 14px', textAlign: 'center' }}>
+                      <div style={{ display: 'flex', gap: '6px', justifyContent: 'center' }}>
+                        <button
+                          className="secondary"
+                          style={{ padding: '3px 8px', fontSize: '11px' }}
+                          onClick={() => setEditingTx(tx)}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          className="danger"
+                          style={{ padding: '3px 8px', fontSize: '11px' }}
+                          onClick={() => handleDelete(tx.id)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
         <PaginationBar
           totalRecords={filtered.length}
@@ -9940,7 +9961,7 @@ function CsvImporter({ onCancel, onComplete }) {
   const [headers, setHeaders] = useState([]);
   const [mapping, setMapping] = useState({ date: '', description: '', amount: '' });
   const [importing, setImporting] = useState(false);
-  
+
   const handleFile = (e) => {
     const f = e.target.files[0];
     if (!f) return;
@@ -9955,7 +9976,7 @@ function CsvImporter({ onCancel, onComplete }) {
         const cols = [];
         for (let i = 0; i < r.length; i++) {
           let char = r[i];
-          if (char === '"' && r[i+1] === '"') { val += '"'; i++; }
+          if (char === '"' && r[i + 1] === '"') { val += '"'; i++; }
           else if (char === '"') { inQuotes = !inQuotes; }
           else if (char === ',' && !inQuotes) { cols.push(val.trim()); val = ''; }
           else { val += char; }
@@ -9963,7 +9984,7 @@ function CsvImporter({ onCancel, onComplete }) {
         cols.push(val.trim());
         return cols;
       }).filter(r => r.length > 1);
-      
+
       const hdrs = rows[0];
       setHeaders(hdrs);
       setData(rows.slice(1).filter(r => r.length === hdrs.length));
@@ -9978,14 +9999,14 @@ function CsvImporter({ onCancel, onComplete }) {
       const transactions = data.map(row => {
         const rowObj = {};
         headers.forEach((h, i) => rowObj[h] = row[i]);
-        
+
         let rawAmtStr = String(rowObj[mapping.amount] || '').trim();
         const isParenNegative = /^\(.*\)$/.test(rawAmtStr);
         let amount = Number(rawAmtStr.replace(/[^0-9.-]+/g, ''));
         if (isParenNegative && amount > 0) amount = -amount;
         let type = amount < 0 ? 'expense' : 'income';
         amount = Math.abs(amount);
-        
+
         // Parse DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD safely without UTC day shifts
         const rawDateStr = String(rowObj[mapping.date] || '').trim();
         let dateStr = getLocalDateStr();
@@ -10010,7 +10031,7 @@ function CsvImporter({ onCancel, onComplete }) {
           category: type === 'expense' ? 'Other' : 'Other'
         };
       }).filter(t => t.amount > 0);
-      
+
       const res = await api('/cashflow/bulk', {
         method: 'POST',
         body: JSON.stringify({ transactions })
@@ -10036,28 +10057,28 @@ function CsvImporter({ onCancel, onComplete }) {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '15px', marginTop: '15px' }}>
             <p>Found {data.length} rows. Please map your columns:</p>
-            
+
             <label>Date Column
-              <select value={mapping.date} onChange={e => setMapping({...mapping, date: e.target.value})}>
+              <select value={mapping.date} onChange={e => setMapping({ ...mapping, date: e.target.value })}>
                 <option value="">-- Select --</option>
                 {headers.map(h => <option key={h} value={h}>{h}</option>)}
               </select>
             </label>
-            
+
             <label>Amount Column
-              <select value={mapping.amount} onChange={e => setMapping({...mapping, amount: e.target.value})}>
+              <select value={mapping.amount} onChange={e => setMapping({ ...mapping, amount: e.target.value })}>
                 <option value="">-- Select --</option>
                 {headers.map(h => <option key={h} value={h}>{h}</option>)}
               </select>
             </label>
-            
+
             <label>Description Column (Optional)
-              <select value={mapping.description} onChange={e => setMapping({...mapping, description: e.target.value})}>
+              <select value={mapping.description} onChange={e => setMapping({ ...mapping, description: e.target.value })}>
                 <option value="">-- Select --</option>
                 {headers.map(h => <option key={h} value={h}>{h}</option>)}
               </select>
             </label>
-            
+
             <div className="modal-actions" style={{ marginTop: '20px' }}>
               <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
               <button onClick={executeImport} className="primary" disabled={importing}>{importing ? 'Importing...' : 'Import Data'}</button>
@@ -10290,7 +10311,7 @@ function App() {
     }
   };
 
-const [privacyMode, setPrivacyMode] = useState(() => {
+  const [privacyMode, setPrivacyMode] = useState(() => {
     return typeof window !== 'undefined' ? localStorage.getItem('networth_privacy_mode') === 'true' : false;
   });
 
@@ -10312,7 +10333,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
     // 0. Flush any pending offline queue items immediately on login/session start
     const syncAndLoadSettings = async () => {
       if (typeof navigator !== 'undefined' && navigator.onLine !== false && getOfflineQueue().length > 0) {
-        try { await flushOfflineQueue(); } catch (_) {}
+        try { await flushOfflineQueue(); } catch (_) { }
       }
       try {
         const data = await api('/settings');
@@ -10354,7 +10375,7 @@ const [privacyMode, setPrivacyMode] = useState(() => {
           if (freshRates && Object.keys(freshRates).length > 0) {
             setSettings(prev => {
               let currentRates = {};
-              try { currentRates = JSON.parse(prev?.exchange_rates || '{}'); } catch(e) {}
+              try { currentRates = JSON.parse(prev?.exchange_rates || '{}'); } catch (e) { }
               const merged = { ...currentRates, ...freshRates };
               return { ...prev, exchange_rates: JSON.stringify(merged, null, 2) };
             });
@@ -10536,31 +10557,35 @@ const [privacyMode, setPrivacyMode] = useState(() => {
     assets: <CrudPage key="assets" title="Assets" endpoint="/assets" settings={s}
       fields={[
         { name: 'name', label: 'Name' }, { name: 'category', label: 'Category', type: 'select', options: categories.asset },
-        { name: 'current_value', label: 'Current Value', type: 'number' }, 
+        { name: 'current_value', label: 'Current Value', type: 'number' },
         { name: 'currency', label: 'Currency', type: 'select', options: Object.keys(CURRENCIES) },
         { name: 'date_added', label: 'Date', type: 'date' }, { name: 'notes', label: 'Notes' }
       ]}
       columns={(s) => [
         { key: 'name', label: 'Name' }, { key: 'category', label: 'Category' },
-        { key: 'current_value', label: 'Current Value', render: (r) => (
-          <div>
-            <div>{money(r.current_value, { currency: r.currency || s.currency })}</div>
-            {r.currency && r.currency !== s.currency && (
-              <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
-                ≈ {money(convertValue(r.current_value, r.currency, s), s)}
-              </div>
-            )}
-          </div>
-        )},
-        { key: 'statement', label: 'Statement', render: (r) => (
-          <button
-            className="secondary"
-            style={{ padding: '3px 8px', fontSize: '11px', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: '4px' }}
-            onClick={(e) => { e.stopPropagation(); setStatementAsset(r); }}
-          >
-            📖 Passbook
-          </button>
-        )},
+        {
+          key: 'current_value', label: 'Current Value', render: (r) => (
+            <div>
+              <div>{money(r.current_value, { currency: r.currency || s.currency })}</div>
+              {r.currency && r.currency !== s.currency && (
+                <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
+                  ≈ {money(convertValue(r.current_value, r.currency, s), s)}
+                </div>
+              )}
+            </div>
+          )
+        },
+        {
+          key: 'statement', label: 'Statement', render: (r) => (
+            <button
+              className="secondary"
+              style={{ padding: '3px 8px', fontSize: '11px', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: '4px' }}
+              onClick={(e) => { e.stopPropagation(); setStatementAsset(r); }}
+            >
+              📖 Passbook
+            </button>
+          )
+        },
         { key: 'date_added', label: 'Date', render: (r) => formatDate(r.date_added, s) },
         { key: 'notes', label: 'Notes' }
       ]}
@@ -10580,16 +10605,18 @@ const [privacyMode, setPrivacyMode] = useState(() => {
       ]}
       columns={(s) => [
         { key: 'name', label: 'Name' }, { key: 'category', label: 'Category' },
-        { key: 'current_value', label: 'Balance', render: (r) => (
-          <div>
-            <div>{money(r.current_value, { currency: r.currency || s.currency })}</div>
-            {r.currency && r.currency !== s.currency && (
-              <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
-                ≈ {money(convertValue(r.current_value, r.currency, s), s)}
-              </div>
-            )}
-          </div>
-        )},
+        {
+          key: 'current_value', label: 'Balance', render: (r) => (
+            <div>
+              <div>{money(r.current_value, { currency: r.currency || s.currency })}</div>
+              {r.currency && r.currency !== s.currency && (
+                <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '2px' }}>
+                  ≈ {money(convertValue(r.current_value, r.currency, s), s)}
+                </div>
+              )}
+            </div>
+          )
+        },
         { key: 'interest_rate', label: 'Rate', render: (r) => r.interest_rate ? `${r.interest_rate}%` : '-' },
         { key: 'minimum_payment', label: 'EMI', render: (r) => money(r.minimum_payment || 0, s) },
         { key: 'emi_day', label: 'Due Day', render: (r) => r.emi_day ? `${r.emi_day}th` : '-' },
