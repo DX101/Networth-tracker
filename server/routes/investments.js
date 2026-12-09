@@ -250,8 +250,17 @@ function enrichInvestmentItem(item) {
   const curPrice = Number(item.current_price || 0);
   const qty = Number(item.quantity || 0);
   const prevClose = Number(item.previous_close);
-  const hasPrevClose = !isFixedIncomeCategory(item.category) && Number.isFinite(prevClose) && prevClose > 0;
-  const dayChange = hasPrevClose ? (curPrice - prevClose) : 0;
+  const now = new Date();
+  const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const buyDate = String(item.buy_date || '').slice(0, 10);
+  const isMarket = !isFixedIncomeCategory(item.category);
+  const refPrice = !isMarket
+    ? 0
+    : (buyDate && buyDate >= todayStr)
+      ? (Number.isFinite(buyPrice) && buyPrice > 0 ? buyPrice : 0)
+      : (Number.isFinite(prevClose) && prevClose > 0 ? prevClose : 0);
+  const hasRef = refPrice > 0;
+  const dayChange = hasRef ? (curPrice - refPrice) : 0;
   return {
     ...item,
     invested_amount: buyPrice * qty,
@@ -260,7 +269,7 @@ function enrichInvestmentItem(item) {
     pnl_percent: buyPrice > 0 ? ((curPrice - buyPrice) / buyPrice * 100) : 0,
     day_change: dayChange,
     day_pnl: dayChange * qty,
-    day_change_percent: hasPrevClose ? ((dayChange / prevClose) * 100) : 0
+    day_change_percent: hasRef ? ((dayChange / refPrice) * 100) : 0
   };
 }
 

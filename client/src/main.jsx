@@ -1008,21 +1008,28 @@ function investmentInvestedAmount(item, settings) {
   return settings ? convertValue(val, item.currency, settings) : val;
 }
 
+function getInvestmentDayRefPrice(item, fallbackPrevClose = 0, todayStr = getLocalDateStr()) {
+  if (!item || isFixedIncome(item.category) || isNps(item.category)) return 0;
+  const buyDate = String(item.buy_date || '').slice(0, 10);
+  const ref = (buyDate && buyDate >= todayStr)
+    ? Number(item.buy_price || 0)
+    : Number(item.previous_close || fallbackPrevClose || 0);
+  return Number.isFinite(ref) && ref > 0 ? ref : 0;
+}
+
 function investmentDayPnl(item, settings) {
-  if (!item || isFixedIncome(item.category)) return 0;
-  const prevClose = Number(item.previous_close);
-  if (!Number.isFinite(prevClose) || prevClose <= 0) return 0;
+  const ref = getInvestmentDayRefPrice(item);
+  if (!ref) return 0;
   const qty = Number(item.quantity ?? item.total_quantity ?? 1);
-  const raw = (Number(item.current_price || 0) - prevClose) * qty;
+  const raw = (Number(item.current_price || 0) - ref) * qty;
   return settings ? convertValue(raw, item.currency, settings) : raw;
 }
 
 function investmentPrevCloseValue(item, settings) {
-  if (!item || isFixedIncome(item.category)) return 0;
-  const prevClose = Number(item.previous_close);
-  if (!Number.isFinite(prevClose) || prevClose <= 0) return 0;
+  const ref = getInvestmentDayRefPrice(item);
+  if (!ref) return 0;
   const qty = Number(item.quantity ?? item.total_quantity ?? 1);
-  const raw = prevClose * qty;
+  const raw = ref * qty;
   return settings ? convertValue(raw, item.currency, settings) : raw;
 }
 
@@ -5166,14 +5173,25 @@ function PortfolioTracker({ settings, categories }) {
     grouped[key].total_invested += Number(r.buy_price || 0) * Number(r.quantity || 1);
   }
 
+  const todayStr = getLocalDateStr();
   const portfolio = Object.values(grouped).map(g => {
     g.avg_buy_price = g.total_quantity > 0 ? (g.total_invested / g.total_quantity) : 0;
     g.current_value = g.current_price * g.total_quantity;
     g.pnl = g.current_value - g.total_invested;
     g.pnl_percent = g.total_invested > 0 ? (g.pnl / g.total_invested) * 100 : 0;
-    g.has_day_data = !isFixedIncome(g.category) && g.previous_close > 0;
-    g.day_pnl = g.has_day_data ? (g.current_price - g.previous_close) * g.total_quantity : 0;
-    g.day_change_percent = g.has_day_data ? ((g.current_price - g.previous_close) / g.previous_close) * 100 : 0;
+    let dayPnlSum = 0;
+    let dayRefSum = 0;
+    for (const lot of g.lots) {
+      const lotQty = Number(lot.quantity || 1);
+      const lotRef = getInvestmentDayRefPrice(lot, g.previous_close, todayStr);
+      if (lotRef > 0) {
+        dayPnlSum += (g.current_price - lotRef) * lotQty;
+        dayRefSum += lotRef * lotQty;
+      }
+    }
+    g.has_day_data = dayRefSum > 0;
+    g.day_pnl = g.has_day_data ? dayPnlSum : 0;
+    g.day_change_percent = g.has_day_data ? ((dayPnlSum / dayRefSum) * 100) : 0;
     return g;
   });
 
@@ -5506,7 +5524,11 @@ function PortfolioTracker({ settings, categories }) {
                       </td>
                       <td><span className="badge" style={{ background: '#334155', color: '#e2e8f0', padding: '2px 8px', borderRadius: '4px', fontSize: '12px' }}>{p.category}</span></td>
                       <td style={{ textAlign: 'right' }}>
-                        {isFdorRd(p.category) ? `${p.lots.length} Deposit${p.lots.length > 1 ? 's' : ''}` : isBond(p.category) ? `${p.total_quantity} Unit${p.total_quantity !== 1 ? 's' : ''}` : p.total_quantity}
+                        {isFdorRd(p.category)
+                          ? `${p.lots.length} Deposit${p.lots.length > 1 ? 's' : ''}`
+                          : isBond(p.category)
+                            ? `${Number(Number(p.total_quantity || 0).toFixed(6))} Unit${p.total_quantity !== 1 ? 's' : ''}`
+                            : Number(Number(p.total_quantity || 0).toFixed(6))}
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <div>{money(showInrPrimary ? stats.inrAvgBuy : stats.nativeAvgBuy, showInrPrimary ? settings : { currency: stats.nativeCurrency })}</div>
@@ -5636,7 +5658,10 @@ function PortfolioTracker({ settings, categories }) {
 
                     {expandedAsset === p.asset_name + '_' + (p.currency || '') && p.lots.map(lot => {
                       const lotQty = Number(lot.quantity || 1);
-                      const lotDayPnl = p.has_day_data ? (Number(p.current_price || 0) - Number(p.previous_close)) * lotQty : 0;
+                      const lotRef = getInvestmentDayRefPrice(lot, p.previous_close, todayStr);
+                      const lotHasDay = lotRef > 0;
+                      const lotDayPnl = lotHasDay ? (Number(p.current_price || 0) - lotRef) * lotQty : 0;
+                      const lotDayPct = lotHasDay ? ((Number(p.current_price || 0) - lotRef) / lotRef) * 100 : 0;
                       const lotStats = getDualCurrencyStats({
                         asset_name: p.asset_name,
                         currency: p.currency,
@@ -5684,8 +5709,8 @@ function PortfolioTracker({ settings, categories }) {
                           <td></td>
                           <DayPnlCell
                             stats={lotStats}
-                            percent={p.day_change_percent}
-                            hasDay={p.has_day_data}
+                            percent={lotDayPct}
+                            hasDay={lotHasDay}
                             showInrPrimary={showInrPrimary}
                             settings={settings}
                             fontSize="13px"
