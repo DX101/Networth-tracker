@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { getDb, ensureInvestmentColumns, withSkipCloudSync } = require('../db');
+const { getDb, ensureInvestmentColumns, ensureCashflowColumns, withSkipCloudSync } = require('../db');
 const { requireUserId } = require('../middleware/auth');
 const { getUserSettingsAndRates, convertCurrency, getOwnedAsset, parseFiniteNumber } = require('../utils/finance');
 const { takeSnapshot } = require('./snapshots');
@@ -473,8 +473,9 @@ router.get('/:id', (req, res) => {
   }
 });
 
-function recordBankDeduction(db, { userId, srcAcc, nativeAmount, invCur, baseCur, rates, txDate, description }) {
+function recordBankDeduction(db, { userId, srcAcc, nativeAmount, invCur, baseCur, rates, txDate, description, investmentId = null }) {
   if (!srcAcc || !(Number(nativeAmount) > 0)) return;
+  ensureCashflowColumns(db);
   const deductAmt = convertCurrency(nativeAmount, invCur, srcAcc.currency || baseCur, rates, baseCur);
   const cashflowAmt = Math.round(convertCurrency(nativeAmount, invCur, baseCur, rates, baseCur) * 100) / 100;
   db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
@@ -482,9 +483,9 @@ function recordBankDeduction(db, { userId, srcAcc, nativeAmount, invCur, baseCur
 
   db.prepare(`
     INSERT INTO cashflow (
-      type, amount, category, date, description, account_id, adjust_balance, user_id
-    ) VALUES ('expense', ?, 'Investment Deposit', ?, ?, ?, 1, ?)
-  `).run(cashflowAmt, txDate, description, srcAcc.id, userId);
+      type, amount, category, date, description, account_id, adjust_balance, investment_id, user_id
+    ) VALUES ('expense', ?, 'Investment Deposit', ?, ?, ?, 1, ?, ?)
+  `).run(cashflowAmt, txDate, description, srcAcc.id, investmentId || null, userId);
 }
 
 // POST create
@@ -590,7 +591,8 @@ router.post('/', async (req, res) => {
           baseCur,
           rates,
           txDate,
-          description: cfDesc
+          description: cfDesc,
+          investmentId: insertedId
         });
       }
     })();
@@ -774,7 +776,8 @@ router.put('/:id', async (req, res) => {
           baseCur,
           rates,
           txDate: deductTxDate,
-          description: cfDesc
+          description: cfDesc,
+          investmentId: Number(req.params.id)
         });
       }
     })();
@@ -1138,11 +1141,62 @@ router.delete('/:id', async (req, res) => {
     const userId = requireUserId(req, res);
     if (!userId) return;
     const db = getDb();
+    ensureInvestmentColumns(db);
+    ensureCashflowColumns(db);
     const existing = db.prepare('SELECT * FROM investments WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!existing) return res.status(404).json({ error: 'Investment not found' });
-    db.prepare('DELETE FROM investments WHERE id = ? AND user_id = ?').run(req.params.id, userId);
+
+    const { currency: baseCur, rates } = getUserSettingsAndRates(db, userId);
+    let reversedCashflowCount = 0;
+
+    db.transaction(() => {
+      let linkedCashflows = db.prepare('SELECT * FROM cashflow WHERE investment_id = ? AND user_id = ?').all(existing.id, userId);
+
+      // Legacy fallback for lots created before investment_id was linked
+      if (linkedCashflows.length === 0 && existing.source_account_id) {
+        const invCur = existing.currency || baseCur;
+        const nativeCost = isFdorRd(existing.category)
+          ? Number(existing.buy_price || 0)
+          : (Number(existing.buy_price || 0) * Number(existing.quantity || 1));
+        const expectedCashflowAmt = Math.round(convertCurrency(nativeCost, invCur, baseCur, rates, baseCur) * 100) / 100;
+        const namePattern1 = `Investment%: Bought ${existing.asset_name} (${existing.category}%`;
+        const namePattern2 = `Investment%: ${existing.asset_name} (${existing.category}%`;
+        const candidates = db.prepare(`
+          SELECT * FROM cashflow
+           WHERE user_id = ?
+             AND investment_id IS NULL
+             AND type = 'expense'
+             AND category = 'Investment Deposit'
+             AND account_id = ?
+             AND date = ?
+             AND (description LIKE ? OR description LIKE ?)
+           ORDER BY id DESC
+        `).all(userId, existing.source_account_id, existing.buy_date || '', namePattern1, namePattern2);
+        const exactMatch = candidates.find(c => Math.abs(Number(c.amount || 0) - expectedCashflowAmt) < 0.05) || (candidates.length === 1 ? candidates[0] : null);
+        if (exactMatch) linkedCashflows = [exactMatch];
+      }
+
+      for (const cf of linkedCashflows) {
+        if (cf.adjust_balance && cf.type === 'expense' && cf.account_id) {
+          const acc = getOwnedAsset(db, cf.account_id, userId);
+          if (acc) {
+            const refundAmt = convertCurrency(Number(cf.amount || 0), baseCur, acc.currency || baseCur, rates, baseCur);
+            db.prepare("UPDATE assets SET current_value = ROUND(current_value + ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+              .run(refundAmt, acc.id, userId);
+          }
+        }
+        db.prepare('DELETE FROM cashflow WHERE id = ? AND user_id = ?').run(cf.id, userId);
+        reversedCashflowCount++;
+      }
+
+      db.prepare('DELETE FROM investments WHERE id = ? AND user_id = ?').run(req.params.id, userId);
+    })();
+
     await takeSnapshot(userId);
-    res.json({ message: 'Investment deleted' });
+    res.json({
+      message: reversedCashflowCount > 0 ? 'Investment deleted and linked bank deduction reversed' : 'Investment deleted',
+      reversedCashflowCount
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

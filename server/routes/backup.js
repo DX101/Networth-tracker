@@ -487,8 +487,8 @@ router.get('/export-json', authMiddleware, (req, res) => {
 const IMPORT_COLUMN_ALLOWLIST = {
   assets: ['name', 'category', 'current_value', 'date_added', 'notes', 'currency', 'created_at', 'updated_at', 'user_id'],
   liabilities: ['name', 'category', 'current_value', 'interest_rate', 'minimum_payment', 'currency', 'total_emis', 'remaining_emis', 'maturity_date', 'emi_day', 'date_added', 'notes', 'created_at', 'updated_at', 'user_id'],
-  investments: ['asset_name', 'category', 'buy_price', 'current_price', 'quantity', 'buy_date', 'platform', 'notes', 'ticker', 'currency', 'is_sip', 'sip_monthly', 'interest_rate', 'maturity_date', 'tenure', 'payout_frequency', 'receiving_account_id', 'receiving_account_name', 'source_account_id', 'source_account_name', 'last_interest_date', 'created_at', 'updated_at', 'user_id'],
-  cashflow: ['type', 'amount', 'category', 'date', 'description', 'is_recurring', 'frequency', 'account_id', 'to_account_id', 'adjust_balance', 'created_at', 'updated_at', 'user_id'],
+  investments: ['asset_name', 'category', 'buy_price', 'current_price', 'quantity', 'buy_date', 'platform', 'notes', 'ticker', 'currency', 'is_sip', 'sip_monthly', 'interest_rate', 'maturity_date', 'tenure', 'payout_frequency', 'receiving_account_id', 'receiving_account_name', 'source_account_id', 'source_account_name', 'last_interest_date', 'previous_close', 'created_at', 'updated_at', 'user_id'],
+  cashflow: ['type', 'amount', 'category', 'date', 'description', 'is_recurring', 'frequency', 'account_id', 'to_account_id', 'adjust_balance', 'investment_id', 'created_at', 'updated_at', 'user_id'],
   snapshots: ['direct_assets', 'total_assets', 'total_liabilities', 'net_worth', 'investment_value', 'investment_pnl', 'monthly_income', 'monthly_expenses', 'snapshot_date', 'is_manual', 'created_at', 'user_id'],
   budgets: ['category', 'monthly_limit', 'month', 'year', 'start_date', 'end_date', 'notes', 'created_at', 'updated_at', 'user_id'],
   budget_expenses: ['budget_id', 'title', 'amount', 'date', 'notes', 'created_at', 'user_id'],
@@ -547,15 +547,17 @@ router.post('/import-json', authMiddleware, (req, res) => {
       const mapAssetId = (val) => (val !== undefined && val !== null && assetIdMap.has(Number(val)) ? assetIdMap.get(Number(val)) : (val ?? null));
 
       insertTableRows('liabilities', data.liabilities);
-      insertTableRows('investments', data.investments, r => ({
+      const invIdMap = insertTableRows('investments', data.investments, r => ({
         ...r,
         receiving_account_id: mapAssetId(r.receiving_account_id),
         source_account_id: mapAssetId(r.source_account_id)
       }));
+      const mapInvId = (val) => (val !== undefined && val !== null && invIdMap.has(Number(val)) ? invIdMap.get(Number(val)) : null);
       insertTableRows('cashflow', data.cashflow, r => ({
         ...r,
         account_id: mapAssetId(r.account_id),
-        to_account_id: mapAssetId(r.to_account_id)
+        to_account_id: mapAssetId(r.to_account_id),
+        investment_id: mapInvId(r.investment_id)
       }));
       insertTableRows('snapshots', data.snapshots);
 

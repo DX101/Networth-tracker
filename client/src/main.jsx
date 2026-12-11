@@ -5284,11 +5284,12 @@ function PortfolioTracker({ settings, categories }) {
   }
 
   async function remove(id) {
-    if (confirm('Delete this investment lot?')) {
+    if (confirm('Delete this investment lot? Any linked bank deduction and Cashflow deposit entry will also be reversed.')) {
       try {
-        await api(`/investments/${id}`, { method: 'DELETE' });
+        const res = await api(`/investments/${id}`, { method: 'DELETE' });
         await load();
         setGraphRefresh((value) => value + 1);
+        showToast(res?.message || 'Investment deleted', 'success');
       } catch (err) {
         setError(err.message);
       }
@@ -10441,6 +10442,7 @@ function App() {
   const [statementAsset, setStatementAsset] = useState(null);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine !== false : true);
   const [offlineQueueCount, setOfflineQueueCount] = useState(() => getOfflineQueue().length);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(null);
   const [downloadedUpdate, setDownloadedUpdate] = useState(null);
   const mobileNavRef = useRef(null);
   const touchStartX = useRef(0);
@@ -10483,8 +10485,13 @@ function App() {
   useEffect(() => {
     if (window.electronAPI?.onUpdateStatus) {
       return window.electronAPI.onUpdateStatus((info) => {
-        if (info?.status === 'downloaded') {
+        if (info?.status === 'available' || info?.status === 'downloading') {
+          setDownloadingUpdate(prev => ({ ...(prev || {}), ...info }));
+        } else if (info?.status === 'downloaded') {
+          setDownloadingUpdate(null);
           setDownloadedUpdate(info);
+        } else if (info?.status === 'latest' || info?.status === 'error') {
+          setDownloadingUpdate(null);
         }
       });
     }
@@ -11001,15 +11008,6 @@ function App() {
           }}>
             <span>
               {!isOnline
-                ? `📡 Offline Mode — Transactions you enter are saved locally (${offlineQueueCount} pending sync) and will auto-sync when internet returns.`
-                : `⏳ ${offlineQueueCount} offline transaction${offlineQueueCount > 1 ? 's' : ''} ready to sync...`}
-            </span>
-            {isOnline && offlineQueueCount > 0 && (
-              <button type="button" className="secondary" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => flushOfflineQueue()}>
-                Sync Now
-              </button>
-            )}
-          </div>
         )}
         {downloadedUpdate && (
           <div style={{

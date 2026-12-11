@@ -689,6 +689,11 @@ function ensureCashflowColumns(db) {
       ALTER TABLE cashflow_new RENAME TO cashflow;
     `);
   }
+
+  const cfCols = db.prepare('PRAGMA table_info(cashflow)').all().map(c => c.name);
+  if (!cfCols.includes('investment_id')) {
+    db.exec('ALTER TABLE cashflow ADD COLUMN investment_id INTEGER DEFAULT NULL');
+  }
 }
 
 function ensureCategoriesColumns(db) {
