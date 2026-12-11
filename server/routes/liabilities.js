@@ -144,7 +144,7 @@ router.post('/:id/pay-emi', async (req, res) => {
     const existing = db.prepare('SELECT * FROM liabilities WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!existing) return res.status(404).json({ error: 'Liability not found' });
 
-    const { amount, date, syncCashflow, account_id } = req.body;
+    const { amount, date, syncCashflow, account_id, principal_only } = req.body;
     const rawAmount = amount !== undefined && amount !== null && amount !== '' ? amount : existing.minimum_payment;
     const payment = parseFiniteNumber(rawAmount);
     if (payment === null || Number.isNaN(payment) || payment <= 0) {
@@ -158,13 +158,15 @@ router.post('/:id/pay-emi', async (req, res) => {
     }
 
     const balance = Number(existing.current_value) || 0;
-    const rate = Number(existing.interest_rate) || 0;
+    const rate = principal_only ? 0 : (Number(existing.interest_rate) || 0);
     const monthlyInterest = Math.round((balance * (rate / 100 / 12)) * 100) / 100;
     const principalPaid = Math.max(0, Math.round((payment - monthlyInterest) * 100) / 100);
     const newBalance = Math.max(0, Math.round((balance - principalPaid) * 100) / 100);
 
     let newRemaining = existing.remaining_emis;
-    if (newRemaining !== null && newRemaining !== undefined) {
+    if (newBalance === 0) {
+      newRemaining = 0;
+    } else if (newRemaining !== null && newRemaining !== undefined) {
       newRemaining = Math.max(0, Number(newRemaining) - 1);
     }
 
@@ -181,7 +183,7 @@ router.post('/:id/pay-emi', async (req, res) => {
       let didAdjustAccount = 0;
       if (payAccount) {
         const deductAmt = convertCurrency(payment, liabilityCur, payAccount.currency || baseCur, rates, baseCur);
-        db.prepare("UPDATE assets SET current_value = current_value - ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+        db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
           .run(deductAmt, payAccount.id, userId);
         didAdjustAccount = 1;
       }
@@ -255,7 +257,7 @@ router.post('/:id/foreclose', async (req, res) => {
       let didAdjustAccount = 0;
       if (payAccount && totalPaid > 0) {
         const deductAmt = convertCurrency(totalPaid, liabilityCur, payAccount.currency || baseCur, rates, baseCur);
-        db.prepare("UPDATE assets SET current_value = current_value - ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?")
+        db.prepare("UPDATE assets SET current_value = ROUND(current_value - ?, 2), updated_at = datetime('now') WHERE id = ? AND user_id = ?")
           .run(deductAmt, payAccount.id, userId);
         didAdjustAccount = 1;
       }

@@ -1638,7 +1638,7 @@ function TableFilterBar({
   );
 }
 
-function Table({ columns, rows, onEdit, onDelete, searchPlaceholder = '🔍 Search records...' }) {
+function Table({ columns, rows, onEdit, onDelete, renderRowActions, searchPlaceholder = '🔍 Search records...' }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [pageSize, setPageSize] = useState(() => {
@@ -1715,13 +1715,13 @@ function Table({ columns, rows, onEdit, onDelete, searchPlaceholder = '🔍 Sear
           <thead>
             <tr>
               {columns.map((c) => <th key={c.key}>{c.label}</th>)}
-              {(onEdit || onDelete) && <th>Actions</th>}
+              {(onEdit || onDelete || renderRowActions) && <th>Actions</th>}
             </tr>
           </thead>
           <tbody>
             {paginatedRows.length === 0 ? (
               <tr>
-                <td colSpan={columns.length + (onEdit || onDelete ? 1 : 0)} style={{ textAlign: 'center', padding: '30px', color: '#64748b' }}>
+                <td colSpan={columns.length + (onEdit || onDelete || renderRowActions ? 1 : 0)} style={{ textAlign: 'center', padding: '30px', color: '#64748b' }}>
                   No records found matching your filters.
                 </td>
               </tr>
@@ -1729,8 +1729,9 @@ function Table({ columns, rows, onEdit, onDelete, searchPlaceholder = '🔍 Sear
               paginatedRows.map((row) => (
                 <tr key={row.id}>
                   {columns.map((c) => <td key={c.key}>{c.render ? c.render(row) : row[c.key]}</td>)}
-                  {(onEdit || onDelete) && (
+                  {(onEdit || onDelete || renderRowActions) && (
                     <td className="actions">
+                      {renderRowActions && renderRowActions(row)}
                       {onEdit && <button type="button" className="secondary" onClick={() => onEdit(row)}>Edit</button>}
                       {onDelete && <button type="button" className="danger" onClick={() => onDelete(row.id)}>Delete</button>}
                     </td>
@@ -1930,16 +1931,28 @@ function PerformanceGraph({ config, settings, refreshKey = 0, liveRows = [] }) {
   );
 }
 
-function CrudPage({ title, endpoint, fields, columns, settings, performance, customAction }) {
+function CrudPage({ title, endpoint, fields, columns, settings, performance, customAction, enableDebtActions = false }) {
   const [rows, setRows] = useState([]);
+  const [bankAccounts, setBankAccounts] = useState([]);
   const [editing, setEditing] = useState(null);
+  const [payingDebt, setPayingDebt] = useState(null);
+  const [foreclosingDebt, setForeclosingDebt] = useState(null);
   const [error, setError] = useState('');
   const [graphRefresh, setGraphRefresh] = useState(0);
   const singular = title.endsWith('ies') ? title.slice(0, -3) + 'y' : title.replace(/s$/, '');
   async function load() {
     try {
       setError('');
-      setRows(await api(endpoint));
+      if (enableDebtActions) {
+        const [data, assetList] = await Promise.all([
+          api(endpoint),
+          api('/assets').catch(() => [])
+        ]);
+        setRows(data);
+        setBankAccounts(assetList || []);
+      } else {
+        setRows(await api(endpoint));
+      }
     } catch (err) {
       console.error(err);
       setError(err.message || 'Failed to load data');
@@ -1970,7 +1983,82 @@ function CrudPage({ title, endpoint, fields, columns, settings, performance, cus
       }
     }
   }
-  return <section className="page"><div className="page-head"><h1>{title}</h1><div style={{ display: 'flex', gap: '8px' }}>{customAction}<button onClick={() => setEditing({})}>Add {singular}</button></div></div>{error && <div className="error">{error}</div>}<CrudSummary title={title} rows={rows} settings={settings} /><PerformanceGraph config={performance} settings={settings} refreshKey={graphRefresh} liveRows={rows} /><Table columns={columns(settings)} rows={rows} onEdit={(row) => setEditing({ ...row })} onDelete={remove} />{editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} ${singular}`} fields={fields} initial={editing} onCancel={() => setEditing(null)} onSave={save} settings={settings} />}</section>;
+  const debtRowActions = enableDebtActions ? (row) => (
+    Number(row.current_value || 0) > 0 ? (
+      <>
+        <button
+          type="button"
+          style={{ background: '#10b981', borderColor: '#10b981', color: '#fff', whiteSpace: 'nowrap', fontWeight: 600 }}
+          onClick={() => setPayingDebt(row)}
+        >
+          ✓ Pay EMI
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          style={{ whiteSpace: 'nowrap' }}
+          onClick={() => setForeclosingDebt(row)}
+        >
+          Foreclose
+        </button>
+      </>
+    ) : (
+      <span className="badge" style={{ background: 'rgba(16, 185, 129, 0.16)', color: '#34d399', border: '1px solid #059669', padding: '4px 8px', borderRadius: '6px', fontSize: '11px', whiteSpace: 'nowrap' }}>
+        Paid Off
+      </span>
+    )
+  ) : null;
+
+  return (
+    <section className="page">
+      <div className="page-head"><h1>{title}</h1><div style={{ display: 'flex', gap: '8px' }}>{customAction}<button onClick={() => setEditing({})}>Add {singular}</button></div></div>
+      {error && <div className="error">{error}</div>}
+      <CrudSummary title={title} rows={rows} settings={settings} />
+      <PerformanceGraph config={performance} settings={settings} refreshKey={graphRefresh} liveRows={rows} />
+      <Table columns={columns(settings)} rows={rows} renderRowActions={debtRowActions} onEdit={(row) => setEditing({ ...row })} onDelete={remove} />
+      {editing && <Modal title={`${editing.id ? 'Edit' : 'Add'} ${singular}`} fields={fields} initial={editing} onCancel={() => setEditing(null)} onSave={save} settings={settings} />}
+      {payingDebt && (
+        <PayEmiModal
+          liability={payingDebt}
+          bankAccounts={bankAccounts}
+          settings={settings}
+          onCancel={() => setPayingDebt(null)}
+          onConfirm={async (payload) => {
+            const res = await api(`${endpoint}/${payingDebt.id}/pay-emi`, {
+              method: 'POST',
+              body: JSON.stringify(payload)
+            });
+            const debtName = payingDebt.name;
+            const debtCur = { ...settings, currency: payingDebt.currency || settings.currency };
+            setPayingDebt(null);
+            await load();
+            setGraphRefresh((value) => value + 1);
+            showToast(`EMI paid for ${debtName}! Principal reduced by ${money(res.breakdown.principalPaid, debtCur)}. New balance: ${money(res.breakdown.newBalance, debtCur)}.`, 'success');
+          }}
+        />
+      )}
+      {foreclosingDebt && (
+        <ForecloseModal
+          liability={foreclosingDebt}
+          bankAccounts={bankAccounts}
+          settings={settings}
+          onCancel={() => setForeclosingDebt(null)}
+          onConfirm={async (payload) => {
+            const debtName = foreclosingDebt.name;
+            const debtCur = { ...settings, currency: foreclosingDebt.currency || settings.currency };
+            await api(`${endpoint}/${foreclosingDebt.id}/foreclose`, {
+              method: 'POST',
+              body: JSON.stringify(payload)
+            });
+            setForeclosingDebt(null);
+            await load();
+            setGraphRefresh((value) => value + 1);
+            showToast(`Loan "${debtName}" settled (${money(payload.amount + (payload.charges || 0), debtCur)}).`, 'success');
+          }}
+        />
+      )}
+    </section>
+  );
 }
 
 function BudgetPlanner({ settings }) {
@@ -7205,22 +7293,34 @@ function ForecastManager({ settings }) {
 // Keep backward-compatible alias
 const Projections = ForecastManager;
 
-function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
+function PayEmiModal({ liability, bankAccounts, settings, onCancel, onConfirm }) {
   const [amount, setAmount] = useState(liability.minimum_payment || '');
   const [date, setDate] = useState(getLocalDateStr());
   const [syncCashflow, setSyncCashflow] = useState(true);
+  const [principalOnly, setPrincipalOnly] = useState(false);
+  const [accountId, setAccountId] = useState('');
+  const [accounts, setAccounts] = useState(() => bankAccounts || []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    if (!bankAccounts) {
+      api('/assets').then(res => setAccounts(res || [])).catch(() => {});
+    }
+  }, [bankAccounts]);
+
+  const debtCur = { ...settings, currency: liability.currency || settings.currency };
   const balance = Number(liability.current_value) || 0;
-  const rate = Number(liability.interest_rate) || 0;
+  const rate = principalOnly ? 0 : (Number(liability.interest_rate) || 0);
   const emi = Number(amount) || 0;
   const monthlyInterest = Math.round((balance * (rate / 100 / 12)) * 100) / 100;
   const principal = Math.max(0, Math.round((emi - monthlyInterest) * 100) / 100);
   const newBalance = Math.max(0, Math.round((balance - principal) * 100) / 100);
-  const remainingEmis = liability.remaining_emis !== null && liability.remaining_emis !== undefined
-    ? Math.max(0, Number(liability.remaining_emis) - 1)
-    : null;
+  const remainingEmis = newBalance === 0
+    ? 0
+    : (liability.remaining_emis !== null && liability.remaining_emis !== undefined
+      ? Math.max(0, Number(liability.remaining_emis) - 1)
+      : null);
 
   async function submit(e) {
     e.preventDefault();
@@ -7231,7 +7331,13 @@ function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
     setSaving(true);
     setError('');
     try {
-      await onConfirm({ amount: emi, date, syncCashflow });
+      await onConfirm({
+        amount: emi,
+        date,
+        syncCashflow,
+        principal_only: principalOnly,
+        account_id: accountId ? Number(accountId) : null
+      });
     } catch (err) {
       setError(err.message);
       setSaving(false);
@@ -7247,19 +7353,19 @@ function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
         <div style={{ background: '#0f172a', padding: '16px', borderRadius: '10px', border: '1px solid #334155', marginBottom: '18px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}>
             <span style={{ color: '#94a3b8' }}>Current Outstanding Balance:</span>
-            <strong>{money(balance, settings)}</strong>
+            <strong>{money(balance, debtCur)}</strong>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}>
             <span style={{ color: '#f43f5e' }}>Interest Fee ({rate}% APR):</span>
-            <span style={{ color: '#f43f5e' }}>- {money(monthlyInterest, settings)}</span>
+            <span style={{ color: '#f43f5e' }}>- {money(monthlyInterest, debtCur)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '14px' }}>
             <span style={{ color: '#10b981' }}>Principal Reduced:</span>
-            <span style={{ color: '#10b981', fontWeight: 'bold' }}>{money(principal, settings)}</span>
+            <span style={{ color: '#10b981', fontWeight: 'bold' }}>{money(principal, debtCur)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '10px', marginTop: '6px', borderTop: '1px solid #334155', fontSize: '15px' }}>
             <span style={{ color: '#e2e8f0', fontWeight: 'bold' }}>New Balance After Payment:</span>
-            <strong style={{ color: '#38bdf8', fontSize: '17px' }}>{money(newBalance, settings)}</strong>
+            <strong style={{ color: '#38bdf8', fontSize: '17px' }}>{money(newBalance, debtCur)}</strong>
           </div>
           {remainingEmis !== null && (
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '8px', fontSize: '13px', color: '#94a3b8' }}>
@@ -7276,7 +7382,30 @@ function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
           <label>Payment Date
             <input type="date" value={date} onChange={e => setDate(e.target.value)} required />
           </label>
-          <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: '10px', marginTop: '8px', cursor: 'pointer' }}>
+          <label style={{ gridColumn: 'span 2' }}>Paid From Account (Optional — Deduct Balance)
+            <select value={accountId} onChange={e => setAccountId(e.target.value)} onClick={e => e.stopPropagation()} onMouseDown={e => e.stopPropagation()}>
+              <option value="">-- Optional: Don't deduct from bank balance --</option>
+              {accounts.map(a => (
+                <option key={a.id} value={a.id}>
+                  {a.name} ({money(a.current_value, { ...settings, currency: a.currency || settings.currency })})
+                </option>
+              ))}
+            </select>
+          </label>
+          {Number(liability.interest_rate || 0) > 0 && (
+            <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: '10px', marginTop: '4px', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={principalOnly}
+                onChange={e => setPrincipalOnly(e.target.checked)}
+                style={{ width: 'auto', margin: 0 }}
+              />
+              <span style={{ fontSize: '14px', color: '#e2e8f0' }}>
+                Direct principal reduction (apply full payment without interest split)
+              </span>
+            </label>
+          )}
+          <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: '10px', marginTop: '4px', cursor: 'pointer' }}>
             <input
               type="checkbox"
               checked={syncCashflow}
@@ -7300,14 +7429,23 @@ function PayEmiModal({ liability, settings, onCancel, onConfirm }) {
   );
 }
 
-function ForecloseModal({ liability, settings, onCancel, onConfirm }) {
+function ForecloseModal({ liability, bankAccounts, settings, onCancel, onConfirm }) {
   const [amount, setAmount] = useState(liability.current_value || '');
   const [charges, setCharges] = useState(0);
   const [date, setDate] = useState(getLocalDateStr());
   const [syncCashflow, setSyncCashflow] = useState(true);
+  const [accountId, setAccountId] = useState('');
+  const [accounts, setAccounts] = useState(() => bankAccounts || []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    if (!bankAccounts) {
+      api('/assets').then(res => setAccounts(res || [])).catch(() => {});
+    }
+  }, [bankAccounts]);
+
+  const debtCur = { ...settings, currency: liability.currency || settings.currency };
   const balance = Number(liability.current_value) || 0;
   const payoff = Number(amount) || 0;
   const extraFee = Number(charges) || 0;
@@ -7322,7 +7460,13 @@ function ForecloseModal({ liability, settings, onCancel, onConfirm }) {
     setSaving(true);
     setError('');
     try {
-      await onConfirm({ amount: payoff, charges: extraFee, date, syncCashflow });
+      await onConfirm({
+        amount: payoff,
+        charges: extraFee,
+        date,
+        syncCashflow,
+        account_id: accountId ? Number(accountId) : null
+      });
     } catch (err) {
       setError(err.message);
       setSaving(false);
@@ -7341,15 +7485,15 @@ function ForecloseModal({ liability, settings, onCancel, onConfirm }) {
           </p>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '14px' }}>
             <span style={{ color: '#94a3b8' }}>Outstanding Balance:</span>
-            <strong>{money(balance, settings)}</strong>
+            <strong>{money(balance, debtCur)}</strong>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px', fontSize: '14px' }}>
             <span style={{ color: '#94a3b8' }}>Foreclosure Charges / Fees:</span>
-            <span>{money(extraFee, settings)}</span>
+            <span>{money(extraFee, debtCur)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '10px', marginTop: '6px', borderTop: '1px solid #334155', fontSize: '15px' }}>
             <span style={{ color: '#e2e8f0', fontWeight: 'bold' }}>Total Settlement Outflow:</span>
-            <strong style={{ color: '#38bdf8', fontSize: '17px' }}>{money(total, settings)}</strong>
+            <strong style={{ color: '#38bdf8', fontSize: '17px' }}>{money(total, debtCur)}</strong>
           </div>
         </div>
 
@@ -7362,6 +7506,16 @@ function ForecloseModal({ liability, settings, onCancel, onConfirm }) {
           </label>
           <label>Foreclosure Date
             <input type="date" value={date} onChange={e => setDate(e.target.value)} required />
+          </label>
+          <label style={{ gridColumn: 'span 2' }}>Paid From Account (Optional — Deduct Balance)
+            <select value={accountId} onChange={e => setAccountId(e.target.value)} onClick={e => e.stopPropagation()} onMouseDown={e => e.stopPropagation()}>
+              <option value="">-- Optional: Don't deduct from bank balance --</option>
+              {accounts.map(a => (
+                <option key={a.id} value={a.id}>
+                  {a.name} ({money(a.current_value, { ...settings, currency: a.currency || settings.currency })})
+                </option>
+              ))}
+            </select>
           </label>
           <label style={{ gridColumn: 'span 2', display: 'flex', alignItems: 'center', gap: '10px', marginTop: '8px', cursor: 'pointer' }}>
             <input
@@ -10616,7 +10770,7 @@ function App() {
       ]}
       performance={{ title: 'Asset Growth', type: 'line', series: [{ key: 'total_assets', label: 'Total Assets', color: '#14b8a6', getValue: (r) => Number(r.current_value || 0) }] }}
     />,
-    liabilities: <CrudPage key="liabilities" title="Liabilities" endpoint="/liabilities" settings={s}
+    liabilities: <CrudPage key="liabilities" title="Liabilities" endpoint="/liabilities" settings={s} enableDebtActions
       fields={[
         { name: 'name', label: 'Name' }, { name: 'category', label: 'Category', type: 'select', options: categories.liability },
         { name: 'current_value', label: 'Current Value', type: 'number' },
