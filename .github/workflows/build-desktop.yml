@@ -28,7 +28,18 @@ jobs:
       - name: Build Web Client
         run: npm run build:client
 
-      - name: Build and Publish Electron App
-        run: npx electron-builder --publish always
+      - name: Build Electron Installer & Updater Metadata
+        run: npx electron-builder --win --publish never
+
+      - name: Upload Desktop Installer to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: false
+          files: |
+            release-latest/latest.yml
+            release-latest/NetWorth-Tracker-Setup-*.exe
+            release-latest/NetWorth-Tracker-Setup-*.exe.blockmap
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -53,7 +53,8 @@
       {
         "provider": "github",
         "owner": "DX101",
-        "repo": "Networth-tracker"
+        "repo": "Networth-tracker",
+        "releaseType": "release"
       }
     ],
     "files": [
