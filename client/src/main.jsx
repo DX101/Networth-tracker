@@ -697,30 +697,95 @@ function hasPeriodicPayout(category, payout_frequency) {
   );
 }
 
-function calculateTenure(startDateStr, endDateStr) {
-  if (!startDateStr || !endDateStr) return '';
-  const d1 = new Date(startDateStr);
-  const d2 = new Date(endDateStr);
-  if (isNaN(d1.getTime()) || isNaN(d2.getTime()) || d2 <= d1) return '';
+function parseLocalYmd(dateStr) {
+  const m = String(dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (isNaN(dt.getTime()) || dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+  return dt;
+}
 
-  const diffTime = d2.getTime() - d1.getTime();
-  const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
-  const months = (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth());
+function addMonthsClamped(startDate, totalMonths) {
+  const wholeMonths = Math.trunc(totalMonths);
+  const targetMonth = startDate.getMonth() + wholeMonths;
+  const origDay = startDate.getDate();
+  const res = new Date(startDate.getFullYear(), targetMonth, 1);
+  const lastDay = new Date(res.getFullYear(), res.getMonth() + 1, 0).getDate();
+  res.setDate(Math.min(origDay, lastDay));
+  return res;
+}
 
-  if (diffDays >= 360 && diffDays <= 370) return '1 Year';
-  if (diffDays >= 725 && diffDays <= 735) return '2 Years';
-  if (diffDays >= 1090 && diffDays <= 1100) return '3 Years';
-  if (diffDays >= 1820 && diffDays <= 1830) return '5 Years';
-  if (months > 0 && Math.abs(diffDays - Math.round(months * 30.4375)) <= 5) {
-    if (months % 12 === 0) return `${months / 12} ${months / 12 === 1 ? 'Year' : 'Years'}`;
-    if (months > 12) {
-      const yrs = Math.floor(months / 12);
-      const rem = months % 12;
-      return `${yrs} ${yrs === 1 ? 'Year' : 'Years'} ${rem} Months`;
-    }
-    return `${months} Months`;
+function parseTenureAndAdd(startDateStr, tenureStr) {
+  const start = parseLocalYmd(startDateStr);
+  if (!start || !tenureStr) return '';
+  const text = String(tenureStr).trim().toLowerCase();
+  if (!text) return '';
+
+  let totalMonths = 0;
+  let totalDays = 0;
+  let matched = false;
+
+  const yearMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:years?|yrs?|y\b)/i);
+  if (yearMatch) {
+    totalMonths += Number(yearMatch[1]) * 12;
+    matched = true;
   }
-  return `${diffDays} Days`;
+  const monthMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:months?|mons?|mos?|m\b)/i);
+  if (monthMatch) {
+    totalMonths += Number(monthMatch[1]);
+    matched = true;
+  }
+  const weekMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:weeks?|wks?|w\b)/i);
+  if (weekMatch) {
+    totalDays += Number(weekMatch[1]) * 7;
+    matched = true;
+  }
+  const dayMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:days?|d\b)/i);
+  if (dayMatch) {
+    totalDays += Number(dayMatch[1]);
+    matched = true;
+  }
+
+  if (!matched || (totalMonths <= 0 && totalDays <= 0)) return '';
+
+  const wholeMonths = Math.floor(totalMonths);
+  const fractionalMonthDays = Math.round((totalMonths - wholeMonths) * 30.4375);
+  let target = wholeMonths > 0 ? addMonthsClamped(start, wholeMonths) : new Date(start.getFullYear(), start.getMonth(), start.getDate());
+  const addDays = Math.round(totalDays) + fractionalMonthDays;
+  if (addDays > 0) {
+    target = new Date(target.getFullYear(), target.getMonth(), target.getDate() + addDays);
+  }
+  if (target <= start) return '';
+  return getLocalDateStr(target);
+}
+
+function calculateTenure(startDateStr, endDateStr) {
+  const d1 = parseLocalYmd(startDateStr);
+  const d2 = parseLocalYmd(endDateStr);
+  if (!d1 || !d2 || d2 <= d1) return '';
+
+  let years = d2.getFullYear() - d1.getFullYear();
+  let months = d2.getMonth() - d1.getMonth();
+  let days = d2.getDate() - d1.getDate();
+
+  if (days < 0) {
+    const prevMonthDays = new Date(d2.getFullYear(), d2.getMonth(), 0).getDate();
+    days += prevMonthDays;
+    months -= 1;
+  }
+  if (months < 0) {
+    years -= 1;
+    months += 12;
+  }
+
+  const parts = [];
+  if (years > 0) parts.push(`${years} ${years === 1 ? 'Year' : 'Years'}`);
+  if (months > 0) parts.push(`${months} ${months === 1 ? 'Month' : 'Months'}`);
+  if (days > 0) parts.push(`${days} ${days === 1 ? 'Day' : 'Days'}`);
+  return parts.join(' ');
 }
 
 function calculateInsuranceTerm(startDateStr, endDateStr) {
@@ -2388,9 +2453,27 @@ function Modal({ title, fields, initial, onCancel, onSave, settings }) {
                             next.deduct_amount = delta > 0.009 ? delta : Number(tot.toFixed(2));
                           }
                         } else if (isFdorRd(next.category) || isBond(next.category)) {
-                          if ((f.name === 'buy_date' || f.name === 'maturity_date') && !next.tenure) {
-                            const autoT = calculateTenure(next.buy_date, next.maturity_date);
-                            if (autoT) next.tenure = autoT;
+                          const effectiveStart = next.buy_date || getLocalDateStr();
+                          if (f.name === 'tenure') {
+                            const autoMat = parseTenureAndAdd(effectiveStart, val);
+                            if (autoMat) {
+                              if (!next.buy_date) next.buy_date = effectiveStart;
+                              next.maturity_date = autoMat;
+                            }
+                          } else if (f.name === 'maturity_date') {
+                            const autoT = calculateTenure(effectiveStart, val);
+                            if (autoT) {
+                              if (!next.buy_date) next.buy_date = effectiveStart;
+                              next.tenure = autoT;
+                            }
+                          } else if (f.name === 'buy_date' && val) {
+                            const matFromTenure = next.tenure ? parseTenureAndAdd(val, next.tenure) : '';
+                            if (matFromTenure) {
+                              next.maturity_date = matFromTenure;
+                            } else if (next.maturity_date) {
+                              const autoT = calculateTenure(val, next.maturity_date);
+                              if (autoT) next.tenure = autoT;
+                            }
                           }
                         }
                         setForm(next);
