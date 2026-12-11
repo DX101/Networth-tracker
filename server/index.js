@@ -34,9 +34,34 @@ app.use(cors({
 }));
 app.use(express.json());
 
-// Fast health check endpoint (no auth/DB lock)
+let dbReady = false;
+let dbInitError = null;
+let dbReadyPromise = null;
+
+// Fast health check endpoint (responds immediately even while DB/cloud boot restore runs)
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, timestamp: Date.now() });
+  if (dbInitError) {
+    return res.status(503).json({ ok: false, error: dbInitError.message, timestamp: Date.now() });
+  }
+  res.json({ ok: true, dbReady, timestamp: Date.now() });
+});
+
+// Ensure API routes wait for initDb() to finish before querying SQLite
+app.use('/api', async (req, res, next) => {
+  if (req.path === '/health') return next();
+  if (dbReady) return next();
+  if (dbInitError) {
+    return res.status(503).json({ error: 'Database initialization failed: ' + dbInitError.message });
+  }
+  try {
+    if (dbReadyPromise) await dbReadyPromise;
+    if (dbInitError) {
+      return res.status(503).json({ error: 'Database initialization failed: ' + dbInitError.message });
+    }
+    next();
+  } catch (err) {
+    res.status(503).json({ error: 'Server is still starting up, please try again in a few seconds.' });
+  }
 });
 
 // Public auth routes (no middleware)
@@ -108,12 +133,17 @@ process.on('message', (msg) => {
 process.on('SIGTERM', gracefulShutdown);
 process.on('SIGINT', gracefulShutdown);
 
-initDb().then(() => {
+httpServer = app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Server running on http://0.0.0.0:${PORT} (accessible locally and on LAN)`);
+});
+
+dbReadyPromise = initDb().then(() => {
+  dbReady = true;
   startCloudSyncScheduler(DB_PATH);
-  httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://0.0.0.0:${PORT} (accessible locally and on LAN)`);
-  });
 }).catch(err => {
+  dbInitError = err;
   console.error('Failed to initialise database:', err);
-  process.exit(1);
+  if (!process.env.RENDER) {
+    process.exit(1);
+  }
 });

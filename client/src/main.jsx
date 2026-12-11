@@ -329,7 +329,7 @@ async function api(path, options = {}) {
   let res;
   const isRemoteServer = baseUrl.startsWith('http') && !baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost');
   const controller = !options.signal ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), options.timeoutMs || (isRemoteServer ? 45000 : 15000)) : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), options.timeoutMs || (isRemoteServer ? 90000 : 15000)) : null;
   try {
     res = await fetch(`${baseUrl}${path}`, {
       ...options,
@@ -1113,6 +1113,34 @@ function Auth({ onLogin }) {
   const [submitting, setSubmitting] = useState(false);
   const [showServerConfig, setShowServerConfig] = useState(isMobileApp && !localStorage.getItem('server_url'));
   const [serverUrl, setServerUrl] = useState(localStorage.getItem('server_url') || (isMobileApp ? DEFAULT_CLOUD_API_URL : ''));
+  const [cloudWakeState, setCloudWakeState] = useState('idle'); // 'idle' | 'waking' | 'ready' | 'unreachable'
+
+  // Pre-warm remote Render cloud server while user types credentials so login doesn't hit cold-start timeout
+  useEffect(() => {
+    const baseUrl = getApiBase();
+    const isRemote = baseUrl.startsWith('http') && !baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost');
+    if (!isRemote) {
+      setCloudWakeState('idle');
+      return;
+    }
+    let cancelled = false;
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 85000);
+    setCloudWakeState('waking');
+    fetch(`${baseUrl}/health`, { signal: ctrl.signal })
+      .then(r => {
+        if (!cancelled) setCloudWakeState(r.ok ? 'ready' : 'unreachable');
+      })
+      .catch(() => {
+        if (!cancelled) setCloudWakeState('unreachable');
+      })
+      .finally(() => clearTimeout(tid));
+    return () => {
+      cancelled = true;
+      clearTimeout(tid);
+      ctrl.abort();
+    };
+  }, [serverUrl]);
 
   useEffect(() => {
     function checkHash() {
@@ -1216,13 +1244,19 @@ function Auth({ onLogin }) {
         msg.includes('Failed to fetch') ||
         msg.includes('NetworkError') ||
         msg.includes('Load failed') ||
+        msg.includes('aborted') ||
+        msg.includes('timed out') ||
         msg.includes('Cannot reach') ||
         msg.includes('Server Settings') ||
         msg.includes('<!doctype') ||
         msg.includes('Unexpected token') ||
         msg.includes('not valid JSON')
       ) {
-        setError("Cannot reach backend server. Tap 'Configure Server URL' below and tap '☁️ Connect to Cloud Server' (https://networth-tracker-dzfc.onrender.com). If the server was sleeping, please wait a few seconds and try again.");
+        if (!isMobileApp && localStorage.getItem('server_url')) {
+          setError(`Cannot reach Cloud Server (${serverUrl || DEFAULT_CLOUD_API_URL}). Render's free server may still be waking up (~30–60s) — wait a moment and click Login again, or click '💻 Use Local Desktop Server' below to sign in offline on this PC.`);
+        } else {
+          setError("Cannot reach backend server. Tap 'Configure Server URL' below and tap '☁️ Connect to Cloud Server' (https://networth-tracker-dzfc.onrender.com). If the server was sleeping, please wait a few seconds and try again.");
+        }
         setShowServerConfig(true);
       } else {
         setError(err.message || 'Authentication failed');
@@ -1260,6 +1294,23 @@ function Auth({ onLogin }) {
           {mode === 'forgot' && 'Reset your password'}
           {mode === 'reset' && 'Set a new password'}
         </p>
+
+        {cloudWakeState !== 'idle' && (
+          <div style={{
+            fontSize: '0.78rem',
+            padding: '6px 10px',
+            borderRadius: '8px',
+            marginBottom: '10px',
+            textAlign: 'center',
+            background: cloudWakeState === 'ready' ? 'rgba(16, 185, 129, 0.14)' : cloudWakeState === 'waking' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(245, 158, 11, 0.14)',
+            color: cloudWakeState === 'ready' ? '#34d399' : cloudWakeState === 'waking' ? '#7dd3fc' : '#fbbf24',
+            border: `1px solid ${cloudWakeState === 'ready' ? 'rgba(16, 185, 129, 0.35)' : cloudWakeState === 'waking' ? 'rgba(56, 189, 248, 0.35)' : 'rgba(245, 158, 11, 0.35)'}`
+          }}>
+            {cloudWakeState === 'waking' && '⏳ Waking up Cloud Server (~30–60s if sleeping)...'}
+            {cloudWakeState === 'ready' && '🟢 Cloud Server Online'}
+            {cloudWakeState === 'unreachable' && '⚠️ Cloud Server still waking up or unreachable'}
+          </div>
+        )}
 
         {error && <div className="error">{error}</div>}
         {successMsg && (
@@ -1449,6 +1500,22 @@ function Auth({ onLogin }) {
                 >
                   ☁️ Connect to Cloud Server
                 </button>
+                {!isMobileApp && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    style={{ width: '100%', fontSize: '0.82rem', padding: '7px', background: 'rgba(16, 185, 129, 0.18)', borderColor: '#10b981', color: '#34d399', fontWeight: 600 }}
+                    onClick={() => {
+                      localStorage.removeItem('server_url');
+                      setServerUrl('');
+                      setCloudWakeState('idle');
+                      setError('');
+                      alert('✓ Switched to Local Desktop Server (Offline)');
+                    }}
+                  >
+                    💻 Use Local Desktop Server (Offline)
+                  </button>
+                )}
                 <button
                   type="button"
                   className="secondary"

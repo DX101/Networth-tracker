@@ -222,11 +222,23 @@ async function downloadDriveFileBuffer(drive, fileId) {
   return Buffer.from(driveRes.data);
 }
 
+function withTimeout(promise, ms, label = 'operation') {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * Downloads the latest backup database from Google Drive into targetDbPath.
  * Returns true if restored successfully, false otherwise.
  */
-async function restoreFromGoogleDrive(targetDbPath) {
+async function restoreFromGoogleDrive(targetDbPath, timeoutMs = 15000) {
   try {
     const drive = getDriveClient();
     if (!drive) {
@@ -235,7 +247,7 @@ async function restoreFromGoogleDrive(targetDbPath) {
     }
 
     console.log('[GDrive Sync] Checking Google Drive for cloud database backup...');
-    const targetFile = await findLatestBackupFile(drive);
+    const targetFile = await withTimeout(findLatestBackupFile(drive), timeoutMs, 'Google Drive backup lookup');
     if (!targetFile) {
       console.log('[GDrive Sync] No database backups found in Google Drive.');
       return false;
@@ -243,7 +255,7 @@ async function restoreFromGoogleDrive(targetDbPath) {
 
     console.log(`[GDrive Sync] Found backup: "${targetFile.name}" (ID: ${targetFile.id}, Modified: ${targetFile.modifiedTime}). Downloading...`);
 
-    const buf = await downloadDriveFileBuffer(drive, targetFile.id);
+    const buf = await withTimeout(downloadDriveFileBuffer(drive, targetFile.id), timeoutMs, 'Google Drive backup download');
     if (!isValidSqliteBuffer(buf)) {
       console.error('[GDrive Sync] Downloaded file is not a valid SQLite database. Aborting restore.');
       return false;
