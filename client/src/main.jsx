@@ -11008,6 +11008,35 @@ function App() {
           }}>
             <span>
               {!isOnline
+                ? `📡 Offline Mode — Transactions you enter are saved locally (${offlineQueueCount} pending sync) and will auto-sync when internet returns.`
+                : `⏳ ${offlineQueueCount} offline transaction${offlineQueueCount > 1 ? 's' : ''} ready to sync...`}
+            </span>
+            {isOnline && offlineQueueCount > 0 && (
+              <button type="button" className="secondary" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => flushOfflineQueue()}>
+                Sync Now
+              </button>
+            )}
+          </div>
+        )}
+        {downloadingUpdate && !downloadedUpdate && (
+          <div style={{
+            padding: '10px 14px',
+            marginBottom: '14px',
+            borderRadius: '10px',
+            background: 'rgba(56, 189, 248, 0.14)',
+            border: '1px solid #0284c7',
+            color: '#7dd3fc',
+            fontSize: '13px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '8px'
+          }}>
+            <span>
+              ⬇ New update {downloadingUpdate.version ? `v${downloadingUpdate.version} ` : ''}found! Downloading in the background{downloadingUpdate.percent !== undefined ? ` (${downloadingUpdate.percent}%)` : ''}...
+            </span>
+          </div>
         )}
         {downloadedUpdate && (
           <div style={{
