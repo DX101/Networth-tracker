@@ -1,5 +1,13 @@
 # NetWorth Tracker Release Notes
 
+## v2.5.8 (2026-12-22)
+
+### Cloud Startup, Desktop Recovery & Mobile/Desktop Update Prompts
+- **Fast Render Cloud Boot & Bounded Drive Timeout**: Express now binds immediately on startup with a `dbReadyPromise` readiness guard on API routes (`GET /api/health` responds right away) and a `15s` timeout on Google Drive boot lookup/download, eliminating cold-start port-bind hangs.
+- **Self-Healing Login Wake-Up & Retry**: The Login screen continuously polls remote `/health` every `3.5s` through transient `502`/`503` restarts or `dbReady: false` boot states, automatically switching to **🟢 Cloud Server Online** once ready, while idempotent `GET` and `/auth/*` requests retry transient `502`/`503`/`504` responses.
+- **One-Click Desktop Local Fallback**: Added a direct **💻 Use Local Desktop Server (Offline)** recovery button inside the login error box and Server Settings for Desktop users when Render is asleep or unreachable.
+- **Cross-Platform Update Prompts (Desktop & Mobile)**: Added mobile/APK GitHub Release update checking (`Settings → About → Check for Updates` and top **Download Update** banner) alongside Desktop auto-updates (`v2.5.8`), and bumped Android `versionCode` (`20508`) / `versionName` (`2.5.8`).
+
 ## v2.5.7 (2026-12-11)
 
 ### Portfolio, Investments & Day's P&L

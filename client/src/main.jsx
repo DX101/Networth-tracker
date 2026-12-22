@@ -68,6 +68,38 @@ function parseSafeDate(val) {
   return isNaN(d.getTime()) ? null : d;
 }
 
+const GITHUB_RELEASE_LATEST_URL = 'https://api.github.com/repos/DX101/Networth-tracker/releases/latest';
+const GITHUB_RELEASES_PAGE_URL = 'https://github.com/DX101/Networth-tracker/releases';
+
+function compareSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function checkGitHubReleaseUpdate(currentVersion = (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.5.8')) {
+  try {
+    const res = await fetch(GITHUB_RELEASE_LATEST_URL, { headers: { Accept: 'application/vnd.github+json' } });
+    if (!res.ok) return { status: 'error', error: `GitHub returned HTTP ${res.status}` };
+    const rel = await res.json();
+    const latestVer = String(rel.tag_name || '').replace(/^v/i, '');
+    if (!latestVer) return { status: 'latest', version: currentVersion };
+    const apkAsset = (rel.assets || []).find(a => /\.apk$/i.test(a.name || ''));
+    const downloadUrl = apkAsset?.browser_download_url || rel.html_url || GITHUB_RELEASES_PAGE_URL;
+    if (compareSemver(latestVer, currentVersion) > 0) {
+      return { status: 'available', version: latestVer, downloadUrl, releaseUrl: rel.html_url || GITHUB_RELEASES_PAGE_URL };
+    }
+    return { status: 'latest', version: currentVersion };
+  } catch (err) {
+    return { status: 'error', error: err.message || 'Network error' };
+  }
+}
+
 function showToast(msg, type = 'info') {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(new CustomEvent('app:toast', { detail: { id: Date.now() + Math.random(), msg: String(msg), type } }));
@@ -4683,11 +4715,25 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                     Downloading update ({updateStatus.percent || 0}%)...
                   </span>
                 )}
-                {updateStatus?.status === 'available' && (
+                {updateStatus?.status === 'available' && !window.electronAPI?.checkForUpdates ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <span style={{ color: '#38bdf8', fontSize: '12px', fontWeight: 'bold' }}>
+                      🚀 Update v{updateStatus.version} available!
+                    </span>
+                    <button
+                      type="button"
+                      className="cloud-btn primary"
+                      style={{ background: '#10b981', color: '#fff', fontSize: '12px', padding: '6px 12px', borderRadius: '8px', fontWeight: 'bold' }}
+                      onClick={() => window.open(updateStatus.downloadUrl || GITHUB_RELEASES_PAGE_URL, '_blank', 'noopener,noreferrer')}
+                    >
+                      ⬇️ Download APK / Update
+                    </button>
+                  </div>
+                ) : updateStatus?.status === 'available' ? (
                   <span style={{ color: '#f59e0b', fontSize: '12px', fontWeight: 'bold' }}>
                     New update found (v{updateStatus.version})! Downloading...
                   </span>
-                )}
+                ) : null}
                 {updateStatus?.status === 'latest' && (
                   <span style={{ color: '#10b981', fontSize: '12px', fontWeight: 'bold' }}>
                     ✓ You are on the latest version (v{updateStatus.version || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.5.6')})
@@ -4738,14 +4784,21 @@ function Settings({ settings, setSettings, categories, setCategories, onLogout, 
                     {checkingUpdate || updateStatus?.status === 'checking' ? 'Checking...' : 'Check for Updates'}
                   </button>
                 ) : (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span
-                      style={{ fontSize: '0.78rem', padding: '5px 12px', borderRadius: '12px', background: 'rgba(16, 185, 129, 0.15)', color: '#34d399', border: '1px solid rgba(16, 185, 129, 0.3)', cursor: 'pointer' }}
-                      onClick={() => alert('☁️ Cloud Live-Sync Active!\n\nYour mobile app loads live from Render. Any future update or feature added to the app appears on your phone automatically on every launch with zero downloads required.')}
-                    >
-                      ☁️ Live Auto-Updated
-                    </span>
-                  </div>
+                  <button
+                    type="button"
+                    className="secondary about-check-btn"
+                    style={{ fontSize: '12px', padding: '6px 12px', height: '32px', minHeight: '32px' }}
+                    disabled={checkingUpdate}
+                    onClick={async () => {
+                      setCheckingUpdate(true);
+                      setUpdateStatus({ status: 'checking' });
+                      const res = await checkGitHubReleaseUpdate();
+                      setUpdateStatus(res);
+                      setCheckingUpdate(false);
+                    }}
+                  >
+                    {checkingUpdate ? 'Checking...' : 'Check for Updates'}
+                  </button>
                 )}
               </div>
             </div>
@@ -10580,6 +10633,7 @@ function App() {
   const [offlineQueueCount, setOfflineQueueCount] = useState(() => getOfflineQueue().length);
   const [downloadingUpdate, setDownloadingUpdate] = useState(null);
   const [downloadedUpdate, setDownloadedUpdate] = useState(null);
+  const [mobileUpdate, setMobileUpdate] = useState(null);
   const mobileNavRef = useRef(null);
   const touchStartX = useRef(0);
   const touchStartY = useRef(0);
@@ -10617,7 +10671,7 @@ function App() {
     };
   }, []);
 
-  // Non-blocking Desktop update ready listener
+  // Non-blocking Desktop & Mobile update availability listeners
   useEffect(() => {
     if (window.electronAPI?.onUpdateStatus) {
       return window.electronAPI.onUpdateStatus((info) => {
@@ -10631,6 +10685,17 @@ function App() {
         }
       });
     }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const res = await checkGitHubReleaseUpdate();
+      if (!cancelled && res?.status === 'available') {
+        setMobileUpdate(res);
+      }
+    }, 2000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   // Auto-redirect to login when authentication expires or becomes invalid
@@ -11195,6 +11260,36 @@ function App() {
                 Restart & Update
               </button>
               <button type="button" className="secondary" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => setDownloadedUpdate(null)}>
+                Later
+              </button>
+            </div>
+          </div>
+        )}
+        {!window.electronAPI?.onUpdateStatus && mobileUpdate && (
+          <div style={{
+            padding: '10px 14px',
+            marginBottom: '14px',
+            borderRadius: '10px',
+            background: 'rgba(16, 185, 129, 0.15)',
+            border: '1px solid #10b981',
+            color: '#34d399',
+            fontSize: '13px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '8px'
+          }}>
+            <span>🚀 New update v{mobileUpdate.version} is available!</span>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button
+                type="button"
+                style={{ padding: '4px 12px', fontSize: '12px' }}
+                onClick={() => window.open(mobileUpdate.downloadUrl || GITHUB_RELEASES_PAGE_URL, '_blank', 'noopener,noreferrer')}
+              >
+                ⬇️ Download Update
+              </button>
+              <button type="button" className="secondary" style={{ padding: '4px 10px', fontSize: '12px' }} onClick={() => setMobileUpdate(null)}>
                 Later
               </button>
             </div>
