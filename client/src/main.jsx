@@ -328,21 +328,36 @@ async function api(path, options = {}) {
 
   let res;
   const isRemoteServer = baseUrl.startsWith('http') && !baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost');
-  const controller = !options.signal ? new AbortController() : null;
-  const timeoutId = controller ? setTimeout(() => controller.abort(), options.timeoutMs || (isRemoteServer ? 90000 : 15000)) : null;
-  try {
-    res = await fetch(`${baseUrl}${path}`, {
-      ...options,
-      ...(controller ? { signal: controller.signal } : {}),
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) }
-    });
-  } catch (netErr) {
-    if (timeoutId) clearTimeout(timeoutId);
-    const offlineRes = handleOfflineFallback();
-    if (offlineRes !== null) return offlineRes;
-    throw new Error(`Cannot reach server at ${baseUrl}. Please check your connection and Server Settings.`);
+  const canRetryTransient = isRemoteServer && !options.signal && (method === 'GET' || path.startsWith('/auth/'));
+  const maxAttempts = canRetryTransient ? 4 : 1;
+  const perAttemptMs = options.timeoutMs || (isRemoteServer ? 90000 : 15000);
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = !options.signal ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), perAttemptMs) : null;
+    try {
+      res = await fetch(`${baseUrl}${path}`, {
+        ...options,
+        ...(controller ? { signal: controller.signal } : {}),
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(options.headers || {}) }
+      });
+      if (timeoutId) clearTimeout(timeoutId);
+      if (canRetryTransient && [502, 503, 504].includes(res.status) && attempt < maxAttempts - 1) {
+        await new Promise(r => setTimeout(r, 2500 + attempt * 2000));
+        continue;
+      }
+      break;
+    } catch (netErr) {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (attempt < maxAttempts - 1 && canRetryTransient && !netErr?.message?.includes('aborted')) {
+        await new Promise(r => setTimeout(r, 2500 + attempt * 2000));
+        continue;
+      }
+      const offlineRes = handleOfflineFallback();
+      if (offlineRes !== null) return offlineRes;
+      throw new Error(`Cannot reach server at ${baseUrl}. Please check your connection and Server Settings.`);
+    }
   }
-  if (timeoutId) clearTimeout(timeoutId);
 
   const text = await res.text();
   let data = null;
@@ -1114,8 +1129,9 @@ function Auth({ onLogin }) {
   const [showServerConfig, setShowServerConfig] = useState(isMobileApp && !localStorage.getItem('server_url'));
   const [serverUrl, setServerUrl] = useState(localStorage.getItem('server_url') || (isMobileApp ? DEFAULT_CLOUD_API_URL : ''));
   const [cloudWakeState, setCloudWakeState] = useState('idle'); // 'idle' | 'waking' | 'ready' | 'unreachable'
+  const [wakeRetryKey, setWakeRetryKey] = useState(0);
 
-  // Pre-warm remote Render cloud server while user types credentials so login doesn't hit cold-start timeout
+  // Poll remote Render cloud server cleanly until ready (retried during 502/503 restarts or dbReady:false boot)
   useEffect(() => {
     const baseUrl = getApiBase();
     const isRemote = baseUrl.startsWith('http') && !baseUrl.includes('127.0.0.1') && !baseUrl.includes('localhost');
@@ -1124,23 +1140,42 @@ function Auth({ onLogin }) {
       return;
     }
     let cancelled = false;
-    const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), 85000);
+    let activeCtrl = null;
     setCloudWakeState('waking');
-    fetch(`${baseUrl}/health`, { signal: ctrl.signal })
-      .then(r => {
-        if (!cancelled) setCloudWakeState(r.ok ? 'ready' : 'unreachable');
-      })
-      .catch(() => {
-        if (!cancelled) setCloudWakeState('unreachable');
-      })
-      .finally(() => clearTimeout(tid));
+
+    (async () => {
+      const startedAt = Date.now();
+      const maxWaitMs = 120000;
+      while (!cancelled && Date.now() - startedAt < maxWaitMs) {
+        activeCtrl = new AbortController();
+        const tid = setTimeout(() => activeCtrl?.abort(), 15000);
+        try {
+          const r = await fetch(`${baseUrl}/health`, { signal: activeCtrl.signal });
+          clearTimeout(tid);
+          if (r.ok) {
+            const payload = await r.json().catch(() => ({ ok: true }));
+            if (payload?.dbReady !== false) {
+              if (!cancelled) {
+                setCloudWakeState('ready');
+                setError(prev => (prev && (prev.includes('Cannot reach') || prev.includes('waking up'))) ? '' : prev);
+              }
+              return;
+            }
+          }
+        } catch (_) {
+          clearTimeout(tid);
+        }
+        if (cancelled) return;
+        await new Promise(resolve => setTimeout(resolve, 3500));
+      }
+      if (!cancelled) setCloudWakeState('unreachable');
+    })();
+
     return () => {
       cancelled = true;
-      clearTimeout(tid);
-      ctrl.abort();
+      try { activeCtrl?.abort(); } catch (_) { }
     };
-  }, [serverUrl]);
+  }, [serverUrl, wakeRetryKey]);
 
   useEffect(() => {
     function checkHash() {
@@ -1160,11 +1195,20 @@ function Auth({ onLogin }) {
     return () => window.removeEventListener('hashchange', checkHash);
   }, []);
 
+  function switchToLocalDesktop() {
+    localStorage.removeItem('server_url');
+    setServerUrl('');
+    setCloudWakeState('idle');
+    setError('');
+    showToast('✓ Switched to Local Desktop Server (Offline)', 'success');
+  }
+
   async function submit(e) {
     e.preventDefault();
     setError('');
     setSuccessMsg('');
     setDirectResetUrl('');
+    if (cloudWakeState === 'unreachable') setWakeRetryKey(k => k + 1);
     setSubmitting(true);
 
     try {
@@ -1302,17 +1346,48 @@ function Auth({ onLogin }) {
             borderRadius: '8px',
             marginBottom: '10px',
             textAlign: 'center',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '8px',
+            flexWrap: 'wrap',
             background: cloudWakeState === 'ready' ? 'rgba(16, 185, 129, 0.14)' : cloudWakeState === 'waking' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(245, 158, 11, 0.14)',
             color: cloudWakeState === 'ready' ? '#34d399' : cloudWakeState === 'waking' ? '#7dd3fc' : '#fbbf24',
             border: `1px solid ${cloudWakeState === 'ready' ? 'rgba(16, 185, 129, 0.35)' : cloudWakeState === 'waking' ? 'rgba(56, 189, 248, 0.35)' : 'rgba(245, 158, 11, 0.35)'}`
           }}>
             {cloudWakeState === 'waking' && '⏳ Waking up Cloud Server (~30–60s if sleeping)...'}
             {cloudWakeState === 'ready' && '🟢 Cloud Server Online'}
-            {cloudWakeState === 'unreachable' && '⚠️ Cloud Server still waking up or unreachable'}
+            {cloudWakeState === 'unreachable' && (
+              <>
+                <span>⚠️ Cloud Server still waking up or unreachable</span>
+                <button
+                  type="button"
+                  className="link"
+                  style={{ fontSize: '0.76rem', color: '#fde68a', textDecoration: 'underline', padding: 0, width: 'auto' }}
+                  onClick={() => setWakeRetryKey(k => k + 1)}
+                >
+                  Retry Check
+                </button>
+              </>
+            )}
           </div>
         )}
 
-        {error && <div className="error">{error}</div>}
+        {error && (
+          <div className="error">
+            <div>{error}</div>
+            {!isMobileApp && serverUrl && error.includes('Cannot reach') && (
+              <button
+                type="button"
+                className="secondary"
+                style={{ width: '100%', marginTop: '8px', fontSize: '0.8rem', padding: '7px 10px', background: 'rgba(16, 185, 129, 0.18)', borderColor: '#10b981', color: '#34d399', fontWeight: 600 }}
+                onClick={switchToLocalDesktop}
+              >
+                💻 Use Local Desktop Server (Offline)
+              </button>
+            )}
+          </div>
+        )}
         {successMsg && (
           <div style={{ background: 'rgba(52, 211, 153, 0.15)', color: '#34d399', border: '1px solid #10b981', padding: '10px 14px', borderRadius: '8px', fontSize: '13px', marginBottom: '12px', textAlign: 'left' }}>
             {successMsg}
@@ -1505,13 +1580,7 @@ function Auth({ onLogin }) {
                     type="button"
                     className="secondary"
                     style={{ width: '100%', fontSize: '0.82rem', padding: '7px', background: 'rgba(16, 185, 129, 0.18)', borderColor: '#10b981', color: '#34d399', fontWeight: 600 }}
-                    onClick={() => {
-                      localStorage.removeItem('server_url');
-                      setServerUrl('');
-                      setCloudWakeState('idle');
-                      setError('');
-                      alert('✓ Switched to Local Desktop Server (Offline)');
-                    }}
+                    onClick={switchToLocalDesktop}
                   >
                     💻 Use Local Desktop Server (Offline)
                   </button>
